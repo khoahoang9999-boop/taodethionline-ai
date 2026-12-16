@@ -14,7 +14,7 @@ import {
 import { saveAs } from "file-saver";
 import { StudyGuideData } from "./docx-generator";
 import { svgToPngBuffer } from "./math-figures";
-import { formatAnswerLines } from "./formatter";
+import { formatAnswerLines, parseAppliedQuestion } from "./formatter";
 
 const COMMON_FONT = "Times New Roman";
 const BASE_SIZE = 26; // 13pt
@@ -349,7 +349,9 @@ export async function exportStudyGuideToWord(data: StudyGuideData) {
     let prefix = `Câu ${index}. `;
     
     if (type === "applied") {
-      const lines = q.question.replace(/<[^>]*>?/gm, '').split('\n');
+      const cleanedQ = (q.question || "").replace(/<[^>]*>?/gm, "");
+      const parsedApplied = parseAppliedQuestion(cleanedQ);
+      const lines = parsedApplied.rawLines.length > 0 ? parsedApplied.rawLines : cleanedQ.split("\n");
       
       const firstLine = lines[0] || "";
       const firstLineParagraphChildren: any[] = [

@@ -2015,11 +2015,12 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
       paragraphs.push(
         new Paragraph({
           alignment: AlignmentType.JUSTIFIED,
+          keepNext: parsed.subLines.length > 0,
           children: [
             new TextRun({ text: `Câu ${q.id} `, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "0000FF" }),
             new TextRun({ text: `(1,0 điểm): `, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "000000" }),
             new TextRun({
-              text: parsed.firstLine,
+              text: parsed.firstLine.replace(/\*\*/g, ""),
               font: COMMON_FONT,
               size: BASE_SIZE,
               bold: parsed.subLines.length > 0,
@@ -2065,9 +2066,10 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
         }
       }
 
-      // Sub-item paragraphs: a), b), c)... on separate lines, indented
+      // Sub-item paragraphs: 1., 2., a), b), c)... on separate lines, indented
       parsed.subLines.forEach((line, idx) => {
-        const matchSub = line.match(/^([a-e][\.\)]|[1-9][\.\)])\s*(.*)$/);
+        const cleanLine = line.replace(/\*\*/g, "");
+        const matchSub = cleanLine.match(/^([a-eA-E][\.\)]|[1-9][0-9]?[\.\)]|Bước\s+[1-9][0-9]?\s*[:\.])\s*(.*)$/i);
         if (matchSub) {
           paragraphs.push(
             new Paragraph({
@@ -2086,7 +2088,7 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
               alignment: AlignmentType.JUSTIFIED,
               indent: { left: 280 },
               children: [
-                new TextRun({ text: line, font: COMMON_FONT, size: BASE_SIZE, bold: false, italics: false, color: "000000" }),
+                new TextRun({ text: cleanLine, font: COMMON_FONT, size: BASE_SIZE, bold: false, italics: false, color: "000000" }),
               ],
               spacing: { before: 30, after: idx === parsed.subLines.length - 1 ? 140 : 30, line: 276 },
             })

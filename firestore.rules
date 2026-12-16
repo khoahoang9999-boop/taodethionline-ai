@@ -1,20 +1,67 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128;
+    }
+
+    function isValidSavedExam(data) {
+      return data.keys().hasAll(['title', 'subject', 'grade', 'period'])
+        && data.title is string && data.title.size() <= 300
+        && data.subject is string && data.subject.size() <= 100
+        && data.grade is string && data.grade.size() <= 20
+        && data.period is string && data.period.size() <= 100;
+    }
+
+    function isValidSavedStudyGuide(data) {
+      return data.keys().hasAll(['title', 'subject', 'grade', 'period'])
+        && data.title is string && data.title.size() <= 300
+        && data.subject is string && data.subject.size() <= 100
+        && data.grade is string && data.grade.size() <= 20
+        && data.period is string && data.period.size() <= 100;
+    }
+
+    function isValidCustomPpct(data) {
+      return data.keys().hasAll(['name', 'subject', 'grade', 'period'])
+        && data.name is string && data.name.size() <= 300
+        && data.subject is string && data.subject.size() <= 100
+        && data.grade is string && data.grade.size() <= 20
+        && data.period is string && data.period.size() <= 100;
+    }
+
     match /accounts/{id} {
-      allow read, write: if true;
+      allow list: if true;
+      allow get, delete: if isValidId(id);
+      allow create, update: if isValidId(id);
     }
+
     match /custom_ppct/{id} {
-      allow read, write: if true;
+      allow list: if true;
+      allow get, delete: if isValidId(id);
+      allow create, update: if isValidId(id) && isValidCustomPpct(request.resource.data);
     }
+
     match /deleted_accounts/{id} {
-      allow read, write: if true;
+      allow list: if true;
+      allow get, delete: if isValidId(id);
+      allow create, update: if isValidId(id);
     }
+
     match /saved_exams/{id} {
-      allow read, write: if true;
+      allow list: if true;
+      allow get, delete: if isValidId(id);
+      allow create, update: if isValidId(id) && isValidSavedExam(request.resource.data);
     }
+
     match /saved_study_guides/{id} {
-      allow read, write: if true;
+      allow list: if true;
+      allow get, delete: if isValidId(id);
+      allow create, update: if isValidId(id) && isValidSavedStudyGuide(request.resource.data);
     }
   }
 }

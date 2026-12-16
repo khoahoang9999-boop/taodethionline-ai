@@ -450,7 +450,8 @@ export default function AnswerKeyView({
                             {parsed.firstLine}
                           </span>
                           {parsed.subLines.map((line, lIdx) => {
-                            const matchSub = line.match(/^([a-eA-E][\.\)]|[1-9][\.\)])\s*(.*)$/);
+                            const cleanLine = line.replace(/\*\*/g, "");
+                            const matchSub = cleanLine.match(/^([a-eA-E][\.\)]|[1-9][0-9]?[\.\)]|Bước\s+[1-9][0-9]?\s*[:\.])\s*(.*)$/i);
                             return (
                               <div key={lIdx} className="pl-3 font-normal text-black">
                                 {matchSub ? (
@@ -459,7 +460,7 @@ export default function AnswerKeyView({
                                     <span>{matchSub[2]}</span>
                                   </>
                                 ) : (
-                                  line
+                                  cleanLine
                                 )}
                               </div>
                             );

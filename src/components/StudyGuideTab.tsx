@@ -29,6 +29,7 @@ import { ALL_MATH_TEXTBOOKS } from "../data/math";
 import { exportStudyGuideToWord } from "../lib/docx-study-guide";
 import { StudyGuideData } from "../lib/docx-generator";
 import { isAccountLicensed } from "../lib/client-auth";
+import { parseAppliedQuestion } from "../lib/formatter";
 
 interface StudyGuideTabProps {
   subject: string;
@@ -56,13 +57,15 @@ interface StudyGuideTabProps {
 
 function formatQuestionText(text: string) {
   if (!text) return null;
-  const lines = text.split('\n');
+  const parsed = parseAppliedQuestion(text);
+  const lines = parsed.rawLines.length > 0 ? parsed.rawLines : text.split('\n');
   return (
     <div className="space-y-1.5 mt-0.5">
       {lines.map((line, lIdx) => {
+        const isSubItem = lIdx > 0 && /^\*{0,2}(?:[a-eA-E][\.\)]|[1-9][0-9]?[\.\)]|Bước\s+[1-9][0-9]?\s*[:\.])/i.test(line);
         const parts = line.split(/(\*\*.*?\*\*)/g);
         return (
-          <p key={lIdx} className="leading-relaxed font-normal text-slate-800 text-xs">
+          <p key={lIdx} className={`leading-relaxed font-normal text-slate-800 text-xs ${isSubItem ? "pl-3" : ""}`}>
             {parts.map((part, pIdx) => {
               if (part.startsWith('**') && part.endsWith('**')) {
                 return (

@@ -445,7 +445,8 @@ export default function ExamPaperView({
                         </span>
                       </div>
                       {parsed.subLines.map((line, idx) => {
-                        const matchSub = line.match(/^([a-e][\.\)]|[1-9][\.\)])\s*(.*)$/);
+                        const cleanLine = line.replace(/\*\*/g, "");
+                        const matchSub = cleanLine.match(/^([a-eA-E][\.\)]|[1-9][0-9]?[\.\)]|Bước\s+[1-9][0-9]?\s*[:\.])\s*(.*)$/i);
                         return (
                           <div key={idx} className="font-normal text-black mt-1 pl-4">
                             {matchSub ? (
@@ -454,7 +455,7 @@ export default function ExamPaperView({
                                 <span>{matchSub[2]}</span>
                               </>
                             ) : (
-                              line
+                              cleanLine
                             )}
                           </div>
                         );

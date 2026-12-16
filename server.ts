@@ -2371,6 +2371,7 @@ LƯU Ý BẮT BUỘC:
 1. Từng câu hỏi (${isMath ? "Câu 19, Câu 20, Câu 21" : "Câu 17, Câu 18, Câu 19"}) PHẢI bám sát 100% đúng bài học đã chỉ định ở mục PHÂN BỔ BẮT BUỘC phía trên. Nếu Ma trận phân bổ câu Tự luận Vận dụng ở bài nào (ví dụ: Bài 5 - Ứng xử trên mạng), thì BẮT BUỘC câu đó phải ra đúng bài học đó!
 2. Mỗi câu 1,0 điểm, kèm đáp án và thang điểm/rubric chi tiết đến 0,25đ hoặc 0,5đ.
 3. Lời giải và đáp án viết súc tích, đầy đủ ý chuẩn mực khoa học/sư phạm, đồng nhất 100% thuật ngữ và tên thư mục (dùng '${canonicalTinHocFolder || "TinHoc"}', tuyệt đối không dùng lệch sang 'TinHoc${grade}').
+4. ĐỊNH DẠNG XUỐNG DÒNG BẮT BUỘC: Nếu câu hỏi có nhiều yêu cầu/bước đánh số (1., 2., 3. hoặc a), b), c)), BẮT BUỘC dùng ký tự xuống dòng '\\n' ngay trước mỗi mục 1., 2., 3. hoặc a), b) (VD: "Em hãy thực hiện các thao tác sau:\\n1. Khởi động...\\n2. Truy cập..."), tuyệt đối không viết nối tiếp mục 1. ngay sau dấu hai chấm trên cùng một dòng!
 ${formatRules}
 
 MA TRẬN:
