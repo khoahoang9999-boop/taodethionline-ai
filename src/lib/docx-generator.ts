@@ -24,7 +24,7 @@ import { parseAppliedQuestion, formatAnswerLines } from "./formatter";
 import { getMathStandardObjectives, enrichSpecificationItem } from "../data/mathObjectives";
 import { formatPeriodDisplayLower, syncSpecificationWithMatrix } from "../data/textbooks";
 import { svgToPngBuffer } from "./math-figures";
-import { normalizeMatrixPercentages } from "./matrixUtils";
+import { normalizeMatrixPercentages, partitionFinalExamHalves } from "./matrixUtils";
 
 interface MatrixRow {
   topic: string;
@@ -860,45 +860,7 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
     // Matrix calculation and grouping
     const isFinalExam = (data.period || "").toLowerCase().includes("cuối");
     data.matrix = normalizeMatrixPercentages(data.matrix, isFinalExam);
-    let firstHalfIndices: number[] = [];
-    let secondHalfIndices: number[] = [];
-
-    if (isFinalExam && data.matrix.length > 1) {
-      const hasHalfGroup = data.matrix.some(r => r.halfGroup === "firstHalf" || r.halfGroup === "secondHalf");
-      if (hasHalfGroup) {
-        data.matrix.forEach((r, idx) => {
-          if (r.halfGroup === "secondHalf") {
-            secondHalfIndices.push(idx);
-          } else {
-            firstHalfIndices.push(idx);
-          }
-        });
-      } else {
-        let splitIdx = -1;
-        let accPoints = 0;
-        for (let i = 0; i < data.matrix.length; i++) {
-          const topicStr = data.matrix[i].topic || "";
-          const isLaterTopic = /chủ đề\s*([4-9]|[1-9][0-9])/i.test(topicStr);
-          if (i > 0 && isLaterTopic && firstHalfIndices.length > 0) {
-            splitIdx = i;
-            break;
-          }
-          accPoints += Number(data.matrix[i].totalPoints) || 0;
-          if (accPoints >= 3.25 && i > 0) {
-            splitIdx = i;
-            break;
-          }
-          firstHalfIndices.push(i);
-        }
-        if (splitIdx > 0) {
-          secondHalfIndices = data.matrix.map((_, idx) => idx).slice(splitIdx);
-        } else {
-          const cut = Math.max(1, Math.floor(data.matrix.length * 0.45));
-          firstHalfIndices = data.matrix.map((_, idx) => idx).slice(0, cut);
-          secondHalfIndices = data.matrix.map((_, idx) => idx).slice(cut);
-        }
-      }
-    }
+    const { firstHalfIndices, secondHalfIndices } = partitionFinalExamHalves(data.matrix, isFinalExam);
 
     const totalPeriods = data.matrix.reduce((sum, r) => sum + (Number(r.periods) || 0), 0) || 15;
     const firstHalfPeriods = firstHalfIndices.length > 0
@@ -946,13 +908,13 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
     const tlVdPoints = totalTlVd > 0 ? String(totalTlVd) : (isMath ? "2" : "3");
 
     const totalNbPoints = isMath
-      ? (Number(mcqNbPoints) + Number(tfNbPoints) + Number(saNbPoints) + Number(tlNbPoints)).toFixed(0)
+      ? (Number(mcqNbPoints) + Number(tfNbPoints) + Number(saNbPoints) + Number(tlNbPoints)).toFixed(1)
       : (Number(mcqNbPoints) + Number(tfNbPoints) + Number(tlNbPoints)).toFixed(0);
     const totalThPoints = isMath
-      ? (Number(mcqThPoints) + Number(tfThPoints) + Number(saThPoints) + Number(tlThPoints)).toFixed(0)
+      ? (Number(mcqThPoints) + Number(tfThPoints) + Number(saThPoints) + Number(tlThPoints)).toFixed(1)
       : (Number(mcqThPoints) + Number(tfThPoints) + Number(tlThPoints)).toFixed(0);
     const totalVdPoints = isMath
-      ? (Number(mcqVdPoints) + Number(tfVdPoints) + Number(saVdPoints) + Number(tlVdPoints)).toFixed(0)
+      ? (Number(mcqVdPoints) + Number(tfVdPoints) + Number(saVdPoints) + Number(tlVdPoints)).toFixed(1)
       : (Number(mcqVdPoints) + Number(tfVdPoints) + Number(tlVdPoints)).toFixed(0);
 
     const getTopicSpan = (idx: number) => {

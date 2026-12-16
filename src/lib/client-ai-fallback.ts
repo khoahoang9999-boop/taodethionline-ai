@@ -133,9 +133,13 @@ export function extractAndParseJsonClient(raw: string): any {
   cleaned = cleaned.replace(/,\s*([}\]])/g, "$1");
   try { return JSON.parse(cleaned); } catch {}
 
-  let braceIndex = cleaned.indexOf("{");
-  while (braceIndex !== -1) {
-    const candidate = cleaned.substring(braceIndex);
+  // 2. Slice from FIRST root delimiter ONLY (never skip ahead into nested objects!)
+  const firstBrace = cleaned.indexOf("{");
+  const firstBracket = cleaned.indexOf("[");
+  const isRootArray = firstBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace);
+
+  if (!isRootArray && firstBrace !== -1) {
+    const candidate = cleaned.substring(firstBrace);
     try { return JSON.parse(candidate); } catch {}
     const lastBrace = candidate.lastIndexOf("}");
     if (lastBrace > 0) {
@@ -143,36 +147,61 @@ export function extractAndParseJsonClient(raw: string): any {
       try { return JSON.parse(sliced); } catch {}
       try { return JSON.parse(sliced.replace(/,\s*([}\]])/g, "$1")); } catch {}
     }
-    braceIndex = cleaned.indexOf("{", braceIndex + 1);
-  }
-
-  // Auto-close truncated JSON
-  const firstBrace = cleaned.indexOf("{");
-  const candidate = firstBrace !== -1 ? cleaned.substring(firstBrace) : cleaned;
-  let openBrackets = 0;
-  let openBraces = 0;
-  let inStr = false;
-  let esc = false;
-  for (let i = 0; i < candidate.length; i++) {
-    const c = candidate[i];
-    if (inStr) {
-      if (esc) esc = false;
-      else if (c === "\\") esc = true;
-      else if (c === '"') inStr = false;
-    } else {
-      if (c === '"') inStr = true;
-      else if (c === "{") openBraces++;
-      else if (c === "}") openBraces = Math.max(0, openBraces - 1);
-      else if (c === "[") openBrackets++;
-      else if (c === "]") openBrackets = Math.max(0, openBrackets - 1);
+  } else if (isRootArray && firstBracket !== -1) {
+    const candidate = cleaned.substring(firstBracket);
+    try { return JSON.parse(candidate); } catch {}
+    const lastBracket = candidate.lastIndexOf("]");
+    if (lastBracket > 0) {
+      const sliced = candidate.substring(0, lastBracket + 1);
+      try { return JSON.parse(sliced); } catch {}
+      try { return JSON.parse(sliced.replace(/,\s*([}\]])/g, "$1")); } catch {}
     }
   }
-  let repaired = candidate;
-  if (inStr) repaired += '"';
-  repaired = repaired.replace(/,\s*$/, "");
-  while (openBrackets > 0) { repaired += "]"; openBrackets--; }
-  while (openBraces > 0) { repaired += "}"; openBraces--; }
-  try { return JSON.parse(repaired); } catch {}
+
+  // 3. Auto-close truncated JSON from the FIRST root delimiter
+  const repairTruncated = (rawCandidate: string): any | null => {
+    let openBrackets = 0;
+    let openBraces = 0;
+    let inStr = false;
+    let esc = false;
+    for (let i = 0; i < rawCandidate.length; i++) {
+      const c = rawCandidate[i];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (c === "\\") esc = true;
+        else if (c === '"') inStr = false;
+      } else {
+        if (c === '"') inStr = true;
+        else if (c === "{") openBraces++;
+        else if (c === "}") openBraces = Math.max(0, openBraces - 1);
+        else if (c === "[") openBrackets++;
+        else if (c === "]") openBrackets = Math.max(0, openBrackets - 1);
+      }
+    }
+    let repaired = rawCandidate;
+    if (inStr) repaired += '"';
+    repaired = repaired.replace(/,\s*$/, "");
+    repaired = repaired.replace(/,\s*"[^"]*"\s*:\s*$/, "");
+    while (openBrackets > 0) { repaired += "]"; openBrackets--; }
+    while (openBraces > 0) { repaired += "}"; openBraces--; }
+    repaired = repaired.replace(/,\s*([}\]])/g, "$1");
+    try { return JSON.parse(repaired); } catch { return null; }
+  };
+
+  const candidate = !isRootArray && firstBrace !== -1
+    ? cleaned.substring(firstBrace)
+    : isRootArray && firstBracket !== -1
+      ? cleaned.substring(firstBracket)
+      : cleaned;
+
+  const directRepaired = repairTruncated(candidate);
+  if (directRepaired !== null) return directRepaired;
+
+  const lastCompleteObjEnd = candidate.lastIndexOf("}");
+  if (lastCompleteObjEnd > 0) {
+    const trimmedRepaired = repairTruncated(candidate.substring(0, lastCompleteObjEnd + 1));
+    if (trimmedRepaired !== null) return trimmedRepaired;
+  }
 
   throw new Error("Không thể phân tích dữ liệu JSON trả về từ AI. Vui lòng thử lại.");
 }
@@ -270,14 +299,16 @@ async function callGeminiDirectClient({
   userApiKeys,
   parts,
   temperature = 0.2,
-  maxOutputTokens = 4096,
-  signal
+  maxOutputTokens = 8192,
+  signal,
+  validator
 }: {
   userApiKeys?: any[];
   parts: { text?: string; inlineData?: { data: string; mimeType: string } }[];
   temperature?: number;
   maxOutputTokens?: number;
   signal?: AbortSignal;
+  validator?: (parsed: any) => boolean;
 }): Promise<any> {
   const pool = extractValidUserKeys(userApiKeys);
   if (pool.length === 0) {
@@ -376,6 +407,14 @@ async function callGeminiDirectClient({
           }
 
           const parsed = extractAndParseJsonClient(rawText);
+          if (validator && !validator(parsed)) {
+            lastErrMsg = "Dữ liệu JSON AI trả về chưa đầy đủ cấu trúc yêu cầu.";
+            if (attempt < 2) {
+              await new Promise((r) => setTimeout(r, 600));
+              continue;
+            }
+            break;
+          }
           lastWorkingClientModel = model;
           return parsed;
         } catch (err: any) {
@@ -616,17 +655,44 @@ Xuất DUY NHẤT JSON:
   const textbookPrompt = getOfficialTextbookReferencePrompt(subject, String(grade));
   const parts: any[] = [{ text: systemPrompt }, { text: textbookPrompt }, ...buildReferenceFileParts(referenceFiles)];
 
-  const parsedData = await callGeminiDirectClient({
+  const extractMatrixArray = (obj: any): any[] | null => {
+    if (Array.isArray(obj) && obj.length > 0) return obj;
+    if (obj && typeof obj === "object") {
+      const candidate = obj.matrix || obj.rows || obj.khung_ma_tran || obj.data?.matrix;
+      if (Array.isArray(candidate) && candidate.length > 0) return candidate;
+    }
+    return null;
+  };
+
+  const rawParsed = await callGeminiDirectClient({
     userApiKeys,
     parts,
     temperature: 0.2,
-    maxOutputTokens: 4096,
-    signal
+    maxOutputTokens: 8192,
+    signal,
+    validator: (parsed) => Boolean(extractMatrixArray(parsed))
   });
 
-  if (parsedData?.matrix && Array.isArray(parsedData.matrix)) {
-    parsedData.matrix = normalizeMatrixPercentages(parsedData.matrix, isCuoiKy);
+  const matrixArr = extractMatrixArray(rawParsed);
+  if (!matrixArr) {
+    throw new Error("Khung ma trận AI trả về chưa đầy đủ dữ liệu. Vui lòng thử lại.");
   }
+
+  const parsedData: any = Array.isArray(rawParsed)
+    ? {
+        title: `ĐỀ KIỂM TRA ${period.toUpperCase()} - MÔN ${subject.toUpperCase()} ${grade}`,
+        time: isMath && isCuoiKy ? "90 phút" : "45 phút",
+        subject,
+        grade,
+        period,
+        examFormat,
+        schoolName,
+        schoolYear,
+        matrix: matrixArr
+      }
+    : { ...rawParsed, matrix: matrixArr };
+
+  parsedData.matrix = normalizeMatrixPercentages(parsedData.matrix, isCuoiKy);
   return parsedData;
 }
 
@@ -673,16 +739,29 @@ Xuất DUY NHẤT JSON:
   const textbookPrompt = getOfficialTextbookReferencePrompt(subject, String(grade));
   const parts: any[] = [{ text: systemPrompt }, { text: textbookPrompt }, ...buildReferenceFileParts(referenceFiles)];
 
-  const parsedData = await callGeminiDirectClient({
+  const extractSpecArray = (obj: any): any[] | null => {
+    if (Array.isArray(obj) && obj.length > 0) return obj;
+    if (obj && typeof obj === "object") {
+      const candidate = obj.specification || obj.spec || obj.bang_dac_ta || obj.data?.specification;
+      if (Array.isArray(candidate) && candidate.length > 0) return candidate;
+    }
+    return null;
+  };
+
+  const rawSpec = await callGeminiDirectClient({
     userApiKeys,
     parts,
     temperature: 0.2,
-    maxOutputTokens: 4096,
-    signal
+    maxOutputTokens: 8192,
+    signal,
+    validator: (parsed) => Boolean(extractSpecArray(parsed))
   });
 
+  const specArr = extractSpecArray(rawSpec) || [];
+  const parsedData: any = Array.isArray(rawSpec) ? { specification: specArr } : { ...rawSpec, specification: specArr };
+
   parsedData.specification = syncSpecificationWithMatrix(
-    parsedData?.specification || [],
+    parsedData.specification || [],
     matrix,
     subject,
     String(grade),

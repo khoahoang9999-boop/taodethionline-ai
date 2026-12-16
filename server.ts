@@ -252,13 +252,15 @@ async function executeGeminiWithFailover({
   userCode = "",
   parts,
   config,
-  validateJson = true
+  validateJson = true,
+  validator
 }: {
   userApiKeys?: any[];
   userCode?: string;
   parts: any[];
   config?: any;
   validateJson?: boolean;
+  validator?: (parsed: any) => boolean;
 }) {
   const pool = await getApiKeyPool(userApiKeys, userCode);
   if (pool.length === 0) {
@@ -328,9 +330,12 @@ async function executeGeminiWithFailover({
           if (genResult && genResult.text) {
             if (validateJson) {
               try {
-                extractAndParseJson(genResult.text);
+                const parsedCheck = extractAndParseJson(genResult.text);
+                if (validator && !validator(parsedCheck)) {
+                  throw new Error("Dữ liệu JSON AI trả về thiếu trường bắt buộc.");
+                }
               } catch (parseErr: any) {
-                console.warn(`[Failover JSON Error] Key #${keyIdx + 1} (${keyLabel}) với Model ${modelName} parse JSON lần ${attempt} chưa thành công:`, (parseErr as any)?.message);
+                console.warn(`[Failover JSON Error] Key #${keyIdx + 1} (${keyLabel}) với Model ${modelName} parse/validate JSON lần ${attempt} chưa thành công:`, (parseErr as any)?.message);
                 lastError = parseErr;
                 if (attempt < maxAttempts) {
                   await new Promise((r) => setTimeout(r, 600 * attempt));
@@ -594,81 +599,84 @@ function extractAndParseJson(raw: string): any {
   cleaned = cleaned.replace(/,\s*([}\]])/g, "$1");
   try { return JSON.parse(cleaned); } catch {}
 
-  // 2. Scan for ALL '{' indices and attempt parsing from each position to bypass preambles
-  let braceIndex = cleaned.indexOf("{");
-  while (braceIndex !== -1) {
-    const candidate = cleaned.substring(braceIndex);
+  // 2. Slice from FIRST '{' (or '[') to LAST '}' (or ']') to bypass prose preambles/postscripts
+  // IMPORTANT: Never advance past the first root '{' into nested objects, otherwise truncated JSON
+  // would return a single nested item instead of repairing the outer root object!
+  const firstBrace = cleaned.indexOf("{");
+  const firstBracket = cleaned.indexOf("[");
+  const isRootArray = firstBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace);
+
+  if (!isRootArray && firstBrace !== -1) {
+    const candidate = cleaned.substring(firstBrace);
     try { return JSON.parse(candidate); } catch {}
 
     const lastBrace = candidate.lastIndexOf("}");
     if (lastBrace > 0) {
       const sliced = candidate.substring(0, lastBrace + 1);
       try { return JSON.parse(sliced); } catch {}
-      try {
-        const noTrailing = sliced.replace(/,\s*([}\]])/g, "$1");
-        return JSON.parse(noTrailing);
-      } catch {}
+      try { return JSON.parse(sliced.replace(/,\s*([}\]])/g, "$1")); } catch {}
     }
-
-    braceIndex = cleaned.indexOf("{", braceIndex + 1);
-  }
-
-  // 3. Same for '[' if root is an array
-  let bracketIndex = cleaned.indexOf("[");
-  while (bracketIndex !== -1) {
-    const candidate = cleaned.substring(bracketIndex);
+  } else if (isRootArray && firstBracket !== -1) {
+    const candidate = cleaned.substring(firstBracket);
     try { return JSON.parse(candidate); } catch {}
 
     const lastBracket = candidate.lastIndexOf("]");
     if (lastBracket > 0) {
       const sliced = candidate.substring(0, lastBracket + 1);
       try { return JSON.parse(sliced); } catch {}
-      try {
-        const noTrailing = sliced.replace(/,\s*([}\]])/g, "$1");
-        return JSON.parse(noTrailing);
-      } catch {}
+      try { return JSON.parse(sliced.replace(/,\s*([}\]])/g, "$1")); } catch {}
     }
-
-    bracketIndex = cleaned.indexOf("[", bracketIndex + 1);
   }
 
-  // 4. Auto-close truncated JSON (if response was cut off near token limit)
+  // 3. Auto-close truncated JSON from the FIRST root delimiter (if response was cut off near token limit)
+  const repairTruncated = (rawCandidate: string): any | null => {
+    let openBrackets = 0;
+    let openBraces = 0;
+    let inStr = false;
+    let esc = false;
+
+    for (let i = 0; i < rawCandidate.length; i++) {
+      const c = rawCandidate[i];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (c === "\\") esc = true;
+        else if (c === '"') inStr = false;
+      } else {
+        if (c === '"') inStr = true;
+        else if (c === "{") openBraces++;
+        else if (c === "}") openBraces = Math.max(0, openBraces - 1);
+        else if (c === "[") openBrackets++;
+        else if (c === "]") openBrackets = Math.max(0, openBrackets - 1);
+      }
+    }
+
+    let repaired = rawCandidate;
+    if (inStr) repaired += '"';
+    repaired = repaired.replace(/,\s*$/, "");
+    repaired = repaired.replace(/,\s*"[^"]*"\s*:\s*$/, "");
+    while (openBrackets > 0) { repaired += "]"; openBrackets--; }
+    while (openBraces > 0) { repaired += "}"; openBraces--; }
+    repaired = repaired.replace(/,\s*([}\]])/g, "$1");
+
+    try { return JSON.parse(repaired); } catch { return null; }
+  };
+
   let candidate = cleaned;
-  const firstBrace = cleaned.indexOf("{");
-  const firstBracket = cleaned.indexOf("[");
-  if (firstBrace !== -1 && (firstBracket === -1 || firstBrace < firstBracket)) {
+  if (!isRootArray && firstBrace !== -1) {
     candidate = cleaned.substring(firstBrace);
-  } else if (firstBracket !== -1) {
+  } else if (isRootArray && firstBracket !== -1) {
     candidate = cleaned.substring(firstBracket);
   }
 
-  let openBrackets = 0;
-  let openBraces = 0;
-  let inStr = false;
-  let esc = false;
+  const directRepaired = repairTruncated(candidate);
+  if (directRepaired !== null) return directRepaired;
 
-  for (let i = 0; i < candidate.length; i++) {
-    const c = candidate[i];
-    if (inStr) {
-      if (esc) esc = false;
-      else if (c === "\\") esc = true;
-      else if (c === '"') inStr = false;
-    } else {
-      if (c === '"') inStr = true;
-      else if (c === "{") openBraces++;
-      else if (c === "}") openBraces = Math.max(0, openBraces - 1);
-      else if (c === "[") openBrackets++;
-      else if (c === "]") openBrackets = Math.max(0, openBrackets - 1);
-    }
+  // If truncated mid-property/mid-item inside an array, trim back to the last complete '}' and repair from there
+  const lastCompleteObjEnd = candidate.lastIndexOf("}");
+  if (lastCompleteObjEnd > 0) {
+    const trimmedRepaired = repairTruncated(candidate.substring(0, lastCompleteObjEnd + 1));
+    if (trimmedRepaired !== null) return trimmedRepaired;
   }
-
-  let repaired = candidate;
-  if (inStr) repaired += '"';
-  repaired = repaired.replace(/,\s*$/, "");
-  while (openBrackets > 0) { repaired += "]"; openBrackets--; }
-  while (openBraces > 0) { repaired += "}"; openBraces--; }
-
-  try { return JSON.parse(repaired); } catch {}
 
   console.error("[JSON Parse Error] Raw AI response could not be parsed:", text.slice(0, 500));
   throw new Error("Không thể phân tích dữ liệu JSON trả về từ AI.");
@@ -1643,6 +1651,15 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
       parts.push(...fileParts);
     }
 
+    const extractMatrixArray = (obj: any): any[] | null => {
+      if (Array.isArray(obj) && obj.length > 0) return obj;
+      if (obj && typeof obj === "object") {
+        const candidate = obj.matrix || obj.rows || obj.khung_ma_tran || obj.data?.matrix;
+        if (Array.isArray(candidate) && candidate.length > 0) return candidate;
+      }
+      return null;
+    };
+
     const response = await executeGeminiWithFailover({
       userApiKeys,
       userCode,
@@ -1650,57 +1667,92 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
       config: {
         responseMimeType: "application/json",
         temperature: 0.2,
-        maxOutputTokens: 4096,
-      }
+        maxOutputTokens: 8192,
+      },
+      validator: (parsed) => Boolean(extractMatrixArray(parsed))
     });
 
-    const parsedData = extractAndParseJson(response.text);
+    const rawParsed = extractAndParseJson(response.text);
+    const matrixArr = extractMatrixArray(rawParsed);
+    if (!matrixArr) {
+      throw new Error("AI không trả về được danh sách hàng trong Khung ma trận. Vui lòng thử lại.");
+    }
+    const parsedData: any = Array.isArray(rawParsed)
+      ? {
+          title: `ĐỀ KIỂM TRA ${period.toUpperCase()} - MÔN ${subject.toUpperCase()} ${grade}`,
+          time: isMath && period.includes("Cuối") ? "90 phút" : "45 phút",
+          subject,
+          grade,
+          period,
+          examFormat,
+          schoolName,
+          schoolYear,
+          matrix: matrixArr
+        }
+      : { ...rawParsed, matrix: matrixArr };
 
     if (parsedData.matrix && Array.isArray(parsedData.matrix)) {
       const isCuoiHk1 = period && (period.includes("Cuối kì I") || period.includes("Cuối HK I") || period.includes("Cuối kỳ I") || period.includes("Cuối HK1"));
-      const customLessonMap = new Map<string, any>();
+      const customLessonList: { nameLower: string; lessonNum: string | null; halfGroup: string; periods: number }[] = [];
+      const extractLessonNum = (str: string): string | null => {
+        const m = String(str || "").toLowerCase().match(/bài\s*(\d+)/i);
+        return m ? m[1] : null;
+      };
       if (scopeConfig && scopeConfig.firstHalfLessons) {
         scopeConfig.firstHalfLessons.filter((l: any) => l.selected).forEach((l: any) => {
-          customLessonMap.set(l.name.toLowerCase(), { halfGroup: "firstHalf", periods: l.periods || 2 });
-          if (l.lessonNumber) customLessonMap.set(l.lessonNumber.toLowerCase(), { halfGroup: "firstHalf", periods: l.periods || 2 });
+          customLessonList.push({
+            nameLower: String(l.name || "").toLowerCase().trim(),
+            lessonNum: extractLessonNum(l.lessonNumber || l.name || ""),
+            halfGroup: "firstHalf",
+            periods: l.periods || 2
+          });
         });
       }
       if (scopeConfig && scopeConfig.secondHalfLessons) {
         scopeConfig.secondHalfLessons.filter((l: any) => l.selected).forEach((l: any) => {
-          customLessonMap.set(l.name.toLowerCase(), { halfGroup: "secondHalf", periods: l.periods || 2 });
-          if (l.lessonNumber) customLessonMap.set(l.lessonNumber.toLowerCase(), { halfGroup: "secondHalf", periods: l.periods || 2 });
+          customLessonList.push({
+            nameLower: String(l.name || "").toLowerCase().trim(),
+            lessonNum: extractLessonNum(l.lessonNumber || l.name || ""),
+            halfGroup: "secondHalf",
+            periods: l.periods || 2
+          });
         });
       }
 
       parsedData.matrix = parsedData.matrix.map((row: any) => {
         let halfGroup = row.halfGroup;
         let periods = row.periods;
-        const contentStr = String(row.content || "").toLowerCase();
-        const topicStr = String(row.topic || "").toLowerCase();
+        const contentStr = String(row.content || "").toLowerCase().trim();
+        const topicStr = String(row.topic || "").toLowerCase().trim();
+        const rowLessonNum = extractLessonNum(contentStr);
 
-        for (const [key, val] of customLessonMap.entries()) {
-          if (contentStr.includes(key) || key.includes(contentStr)) {
-            if (val.halfGroup) halfGroup = val.halfGroup;
-            if (val.periods) periods = val.periods;
-            break;
-          }
+        // Match by exact lesson number first (so "bài 1" NEVER matches "bài 10..19") or full lesson name
+        const matchedCustom = customLessonList.find((item) => {
+          if (rowLessonNum && item.lessonNum && rowLessonNum === item.lessonNum) return true;
+          if (item.nameLower && item.nameLower.length > 6 && (contentStr.includes(item.nameLower) || item.nameLower.includes(contentStr))) return true;
+          return false;
+        });
+        if (matchedCustom) {
+          halfGroup = matchedCustom.halfGroup;
+          if (matchedCustom.periods) periods = matchedCustom.periods;
         }
 
-        if (!halfGroup && isCuoiHk1) {
+        if (!halfGroup && isCuoiHk1 && !isMath) {
+          const num = rowLessonNum ? Number(rowLessonNum) : NaN;
           if (String(grade) === "8") {
-            if (contentStr.includes("bài 1") || contentStr.includes("bài 2") || contentStr.includes("bài 3") || contentStr.includes("bài 4") || topicStr.includes("chủ đề 1") || topicStr.includes("chủ đề 2") || topicStr.includes("chủ đề 3")) {
+            if ((!isNaN(num) && num <= 4) || /chủ đề\s*[123]\b/.test(topicStr)) {
               halfGroup = "firstHalf";
-            } else if (contentStr.includes("bài 5") || contentStr.includes("bài 6") || contentStr.includes("bài 7") || contentStr.includes("bài 8") || topicStr.includes("chủ đề 4")) {
+            } else if ((!isNaN(num) && num >= 5) || /chủ đề\s*[4-9]\b/.test(topicStr)) {
               halfGroup = "secondHalf";
             }
           } else if (String(grade) === "7") {
-            if (contentStr.includes("bài 1") || contentStr.includes("bài 2") || contentStr.includes("bài 3") || contentStr.includes("bài 4") || topicStr.includes("chủ đề 1") || topicStr.includes("chủ đề 2") || topicStr.includes("chủ đề 3")) {
+            if ((!isNaN(num) && num <= 4) || /chủ đề\s*[123]\b/.test(topicStr)) {
               halfGroup = "firstHalf";
             } else {
               halfGroup = "secondHalf";
             }
           } else if (String(grade) === "6") {
-            if (contentStr.includes("bài 1") || contentStr.includes("bài 2") || contentStr.includes("bài 3") || contentStr.includes("bài 4") || contentStr.includes("bài 5") || topicStr.includes("chủ đề 1") || topicStr.includes("chủ đề 2")) {
+            if ((!isNaN(num) && num <= 5) || /chủ đề\s*[12]\b/.test(topicStr)) {
               halfGroup = "firstHalf";
             } else {
               halfGroup = "secondHalf";
@@ -1715,6 +1767,17 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
           topic: cleanTopicString(row.topic, String(grade), subject)
         };
       });
+
+      // Guarantee contiguous halfGroup (once secondHalf starts, subsequent rows stay secondHalf)
+      if (isCuoiHk1 && parsedData.matrix.length > 1) {
+        const firstSecondIdx = parsedData.matrix.findIndex((r: any) => r.halfGroup === "secondHalf");
+        if (firstSecondIdx > 0) {
+          parsedData.matrix = parsedData.matrix.map((r: any, idx: number) => ({
+            ...r,
+            halfGroup: idx < firstSecondIdx ? "firstHalf" : "secondHalf"
+          }));
+        }
+      }
 
       parsedData.matrix = normalizeMatrixPercentagesBackend(parsedData.matrix, isCuoiHk1);
       normalizeMatrixAndSpecCounts(parsedData.matrix, [], subject, String(grade), period);
@@ -1789,6 +1852,15 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
       parts.push(...fileParts);
     }
 
+    const extractSpecArray = (obj: any): any[] | null => {
+      if (Array.isArray(obj) && obj.length > 0) return obj;
+      if (obj && typeof obj === "object") {
+        const candidate = obj.specification || obj.spec || obj.bang_dac_ta || obj.data?.specification;
+        if (Array.isArray(candidate) && candidate.length > 0) return candidate;
+      }
+      return null;
+    };
+
     const response = await executeGeminiWithFailover({
       userApiKeys,
       userCode,
@@ -1796,11 +1868,16 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
       config: {
         responseMimeType: "application/json",
         temperature: 0.2,
-        maxOutputTokens: 4096,
-      }
+        maxOutputTokens: 8192,
+      },
+      validator: (parsed) => Boolean(extractSpecArray(parsed))
     });
 
-    const parsedData = extractAndParseJson(response.text);
+    const rawSpecParsed = extractAndParseJson(response.text);
+    const specArr = extractSpecArray(rawSpecParsed) || [];
+    const parsedData: any = Array.isArray(rawSpecParsed)
+      ? { specification: specArr }
+      : { ...rawSpecParsed, specification: specArr };
 
     if (parsedData.specification && Array.isArray(parsedData.specification)) {
       parsedData.specification = parsedData.specification.map((row: any) => ({

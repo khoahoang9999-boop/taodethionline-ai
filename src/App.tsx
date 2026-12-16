@@ -959,6 +959,28 @@ export default function App() {
         }
       }
 
+      // Normalize & verify matrixData.matrix is a non-empty array before moving to Step 2
+      if (Array.isArray(matrixData) && matrixData.length > 0) {
+        matrixData = { matrix: matrixData };
+      } else if (matrixData && typeof matrixData === "object" && !Array.isArray(matrixData.matrix)) {
+        const altMatrix = matrixData.rows || matrixData.khung_ma_tran || matrixData.data?.matrix;
+        if (Array.isArray(altMatrix) && altMatrix.length > 0) {
+          matrixData = { ...matrixData, matrix: altMatrix };
+        }
+      }
+
+      if (!matrixData || !Array.isArray(matrixData.matrix) || matrixData.matrix.length === 0) {
+        if (!shouldUseClientFallback && extractValidUserKeys(userApiKeys).length > 0) {
+          setLoadingMessage("Bước 1/4: Đang tự động lập lại Khung ma trận đầy đủ...");
+          matrixData = await generateMatrixClientFallback(payload, abortControllerRef.current?.signal);
+          shouldUseClientFallback = true;
+        }
+      }
+
+      if (!matrixData || !Array.isArray(matrixData.matrix) || matrixData.matrix.length === 0) {
+        throw new Error("Khung ma trận AI trả về chưa đầy đủ dữ liệu. Vui lòng bấm tạo đề lại.");
+      }
+
       // BƯỚC 2: Khởi tạo Bảng đặc tả dựa trên Khung ma trận
       setGenerationStep(2);
       setLoadingMessage("Bước 2/4: Đang lập Bảng đặc tả 3 mức độ tư duy chi tiết...");
@@ -1022,9 +1044,23 @@ export default function App() {
         }
       }
 
+      if (Array.isArray(specData) && specData.length > 0) {
+        specData = { specification: specData };
+      } else if (specData && typeof specData === "object" && !Array.isArray(specData.specification)) {
+        const altSpec = specData.spec || specData.bang_dac_ta || specData.data?.specification;
+        if (Array.isArray(altSpec) && altSpec.length > 0) {
+          specData = { ...specData, specification: altSpec };
+        }
+      }
+
+      if (!specData || !Array.isArray(specData.specification) || specData.specification.length === 0) {
+        throw new Error("Bảng đặc tả AI trả về chưa đầy đủ dữ liệu. Vui lòng bấm tạo đề lại.");
+      }
+
       const combinedData = {
         ...matrixData,
-        specification: specData.specification || [],
+        matrix: matrixData.matrix,
+        specification: specData.specification,
         departmentName: departmentName.trim() || "XÃ HÀM YÊN",
         schoolName: schoolName.trim() || "TRƯỜNG THCS TÂN LOAN",
         time: examTime.trim() || "45 phút",
@@ -1094,7 +1130,13 @@ export default function App() {
     }
 
     const activeData = customBaseData || testData;
-    if (!activeData || !activeData.matrix || !activeData.specification) {
+    if (
+      !activeData ||
+      !Array.isArray(activeData.matrix) ||
+      activeData.matrix.length === 0 ||
+      !Array.isArray(activeData.specification) ||
+      activeData.specification.length === 0
+    ) {
       setError("Vui lòng tạo Khung ma trận và Bảng đặc tả trước.");
       return false;
     }

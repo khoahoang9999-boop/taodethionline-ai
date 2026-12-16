@@ -1,6 +1,6 @@
 import React, { useMemo } from "react";
 import { getMathStandardObjectives } from "../data/mathObjectives";
-import { normalizeMatrixPercentages } from "../lib/matrixUtils";
+import { normalizeMatrixPercentages, partitionFinalExamHalves } from "../lib/matrixUtils";
 import { formatPeriodDisplayLower } from "../data/textbooks";
 
 interface MatrixRow {
@@ -113,46 +113,11 @@ export default function MatrixView({
 
   const isMath = subject.toLowerCase().trim().includes("toán") || matrix.some(r => (r.sa_nb || 0) > 0 || (r.sa_th || 0) > 0 || (r.sa_vd || 0) > 0);
 
-  // Partition matrix rows into First Half (30%) and Second Half (70%) for Final exams
-  let firstHalfIndices: number[] = [];
-  let secondHalfIndices: number[] = [];
-
-  if (isFinalExam && matrix.length > 1) {
-    const hasHalfGroup = matrix.some(r => r.halfGroup === "firstHalf" || r.halfGroup === "secondHalf");
-    if (hasHalfGroup) {
-      matrix.forEach((r, idx) => {
-        if (r.halfGroup === "secondHalf") {
-          secondHalfIndices.push(idx);
-        } else {
-          firstHalfIndices.push(idx);
-        }
-      });
-    } else {
-      let splitIdx = -1;
-      let accPoints = 0;
-      for (let i = 0; i < matrix.length; i++) {
-        const topicStr = matrix[i].topic || "";
-        const isLaterTopic = /chủ đề\s*([4-9]|[1-9][0-9])|chương\s*(iv|v|vi|[4-9])/i.test(topicStr);
-        if (i > 0 && isLaterTopic && firstHalfIndices.length > 0) {
-          splitIdx = i;
-          break;
-        }
-        accPoints += Number(matrix[i].totalPoints) || 0;
-        if (accPoints >= 3.25 && i > 0) {
-          splitIdx = i;
-          break;
-        }
-        firstHalfIndices.push(i);
-      }
-      if (splitIdx > 0) {
-        secondHalfIndices = matrix.map((_, idx) => idx).slice(splitIdx);
-      } else {
-        const cut = Math.max(1, Math.floor(matrix.length * 0.45));
-        firstHalfIndices = matrix.map((_, idx) => idx).slice(0, cut);
-        secondHalfIndices = matrix.map((_, idx) => idx).slice(cut);
-      }
-    }
-  }
+  // Partition matrix rows into strictly contiguous First Half (30%) and Second Half (70%) for Final exams
+  const { firstHalfIndices, secondHalfIndices } = useMemo(
+    () => partitionFinalExamHalves(matrix, isFinalExam),
+    [matrix, isFinalExam]
+  );
 
   // Calculate summary totals
   const totalPeriods = matrix.reduce((sum, r) => sum + (Number(r.periods) || 0), 0) || (isMath ? 53 : 15);

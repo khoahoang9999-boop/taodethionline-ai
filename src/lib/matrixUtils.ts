@@ -165,3 +165,53 @@ export function normalizeMatrixPercentages<T extends MatrixRowLike>(
     percentage: balancedPerc[idx]
   }));
 }
+
+/**
+ * Guarantees strictly contiguous First Half (30%) and Second Half (70%) row index ranges
+ * for Final Exams so HTML/DOCX rowSpan merges NEVER overlap or shift columns.
+ */
+export function partitionFinalExamHalves<T extends MatrixRowLike>(
+  matrix: T[],
+  isFinalExam: boolean
+): { firstHalfIndices: number[]; secondHalfIndices: number[] } {
+  if (!isFinalExam || !Array.isArray(matrix) || matrix.length <= 1) {
+    return { firstHalfIndices: [], secondHalfIndices: [] };
+  }
+
+  let splitIdx = -1;
+  const firstSecondHalfIdx = matrix.findIndex((r) => r.halfGroup === "secondHalf");
+  if (firstSecondHalfIdx > 0 && firstSecondHalfIdx < matrix.length) {
+    splitIdx = firstSecondHalfIdx;
+  }
+
+  if (splitIdx <= 0 || splitIdx >= matrix.length) {
+    let accPoints = 0;
+    for (let i = 0; i < matrix.length; i++) {
+      const topicStr = String(matrix[i].topic || "");
+      const isLaterTopic = /chủ đề\s*([4-9]|[1-9][0-9])|chương\s*(iv|v|vi|[4-9])/i.test(topicStr);
+      if (i > 0 && isLaterTopic) {
+        splitIdx = i;
+        break;
+      }
+      accPoints += Number(matrix[i].totalPoints) || 0;
+      if (accPoints >= 3.25 && i > 0) {
+        splitIdx = i;
+        break;
+      }
+    }
+  }
+
+  if (splitIdx <= 0 || splitIdx >= matrix.length) {
+    splitIdx = Math.max(1, Math.min(matrix.length - 1, Math.floor(matrix.length * 0.45)));
+  }
+
+  const firstHalfIndices: number[] = [];
+  const secondHalfIndices: number[] = [];
+  for (let i = 0; i < matrix.length; i++) {
+    if (i < splitIdx) firstHalfIndices.push(i);
+    else secondHalfIndices.push(i);
+  }
+
+  return { firstHalfIndices, secondHalfIndices };
+}
+
