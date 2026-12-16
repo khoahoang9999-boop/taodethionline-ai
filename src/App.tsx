@@ -7,6 +7,13 @@ import React, { useState, useRef } from "react";
 import { formatVietnameseError } from "./lib/error-formatter";
 import { generateDocx } from "./lib/docx-generator";
 import { exportStudyGuideToWord } from "./lib/docx-study-guide";
+import {
+  extractValidUserKeys,
+  generateMatrixClientFallback,
+  generateSpecClientFallback,
+  generateVariantPartClientFallback,
+  generateStudyGuideClientFallback
+} from "./lib/client-ai-fallback";
 import { 
   FileText, 
   Loader2, 
@@ -897,82 +904,122 @@ export default function App() {
       setGenerationStep(1);
       setLoadingMessage("Bước 1/4: Đang lập Khung ma trận kiểm tra chuẩn Bộ GD&ĐT...");
 
-      const matrixRes = await fetch("/api/generate-matrix", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: abortControllerRef.current?.signal,
-      });
-
-      const matrixText = await matrixRes.text();
       let matrixData: any = null;
+      let shouldUseClientFallback = false;
+      let matrixFallbackReason = "";
       try {
-        matrixData = JSON.parse(matrixText);
-      } catch {
-        if (matrixText.includes("FUNCTION_INVOCATION_FAILED") || matrixText.includes("server error") || matrixText.includes("timeout") || matrixText.includes("Timeout")) {
-          throw new Error("Lỗi phản hồi máy chủ: Thời gian xử lý ma trận của AI vượt quá giới hạn phản hồi của hệ thống. Vui lòng thử lại hoặc giảm bớt số lượng bài học cần kiểm tra.");
+        const matrixRes = await fetch("/api/generate-matrix", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: abortControllerRef.current?.signal,
+        });
+
+        const matrixText = await matrixRes.text();
+        try {
+          matrixData = JSON.parse(matrixText);
+        } catch {
+          shouldUseClientFallback = true;
+          matrixFallbackReason = `HTTP ${matrixRes.status}${matrixText ? ` (${matrixText.replace(/<[^>]+>/g, " ").trim().slice(0, 80)})` : ""}`;
         }
-        if (matrixText.includes("<!doctype html") || matrixText.includes("<html")) {
-          throw new Error("Hệ thống máy chủ hoặc AI đang bận trong giây lát. Vui lòng thử lại.");
+
+        if (!shouldUseClientFallback && (!matrixRes.ok || matrixData?.error)) {
+          let errMsg = matrixData?.error || "Không thể khởi tạo Khung ma trận";
+          if (typeof errMsg === "string") {
+            try {
+              const parsed = JSON.parse(errMsg);
+              errMsg = parsed?.error?.message || parsed?.message || errMsg;
+            } catch {
+              // keep string
+            }
+          }
+          if (errMsg.includes("503") || errMsg.includes("UNAVAILABLE")) {
+            errMsg = "Mô hình AI đang có lưu lượng truy cập cao. Vui lòng thử lại ngay.";
+          }
+          throw new Error(errMsg);
         }
-        throw new Error("Lỗi phản hồi dữ liệu Khung ma trận từ hệ thống. Vui lòng thử lại.");
+      } catch (fetchErr: any) {
+        if (fetchErr?.name === "AbortError") throw fetchErr;
+        if (!shouldUseClientFallback && fetchErr instanceof TypeError) {
+          shouldUseClientFallback = true;
+          matrixFallbackReason = fetchErr.message || "Không thể kết nối máy chủ API";
+        } else if (!shouldUseClientFallback) {
+          throw fetchErr;
+        }
       }
 
-      if (!matrixRes.ok || matrixData?.error) {
-        let errMsg = matrixData?.error || "Không thể khởi tạo Khung ma trận";
-        if (typeof errMsg === "string") {
-          try {
-            const parsed = JSON.parse(errMsg);
-            errMsg = parsed?.error?.message || parsed?.message || errMsg;
-          } catch {
-            // keep string
-          }
+      if (shouldUseClientFallback) {
+        if (extractValidUserKeys(userApiKeys).length > 0) {
+          setLoadingMessage("Bước 1/4: Đang kết nối trực tiếp Google AI để lập Khung ma trận...");
+          matrixData = await generateMatrixClientFallback(payload, abortControllerRef.current?.signal);
+        } else {
+          throw new Error(
+            `Không thể kết nối máy chủ API tạo ma trận (${matrixFallbackReason || "không phản hồi JSON"}). Vui lòng nhập Gemini API Key cá nhân trong 'Cài đặt API Key' để kích hoạt chế độ tạo đề trực tiếp hoặc thử lại sau.`
+          );
         }
-        if (errMsg.includes("503") || errMsg.includes("UNAVAILABLE")) {
-          errMsg = "Mô hình AI đang có lưu lượng truy cập cao. Vui lòng thử lại ngay.";
-        }
-        throw new Error(errMsg);
       }
 
       // BƯỚC 2: Khởi tạo Bảng đặc tả dựa trên Khung ma trận
       setGenerationStep(2);
       setLoadingMessage("Bước 2/4: Đang lập Bảng đặc tả 3 mức độ tư duy chi tiết...");
 
-      const specRes = await fetch("/api/generate-spec", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...payload, matrix: matrixData.matrix }),
-        signal: abortControllerRef.current?.signal,
-      });
-
-      const specText = await specRes.text();
+      const specPayload = { ...payload, matrix: matrixData.matrix };
       let specData: any = null;
-      try {
-        specData = JSON.parse(specText);
-      } catch {
-        if (specText.includes("FUNCTION_INVOCATION_FAILED") || specText.includes("server error") || specText.includes("timeout") || specText.includes("Timeout")) {
-          throw new Error("Lỗi phản hồi máy chủ: Thời gian xử lý bảng đặc tả của AI vượt quá giới hạn phản hồi của hệ thống. Vui lòng thử lại hoặc giảm bớt số lượng bài học cần kiểm tra.");
-        }
-        if (specText.includes("<!doctype html") || specText.includes("<html")) {
-          throw new Error("Hệ thống máy chủ hoặc AI đang bận trong giây lát. Vui lòng thử lại.");
-        }
-        throw new Error("Lỗi phản hồi dữ liệu Bảng đặc tả từ hệ thống. Vui lòng thử lại.");
-      }
+      let specFallback = shouldUseClientFallback;
+      let specFallbackReason = "";
 
-      if (!specRes.ok || specData?.error) {
-        let errMsg = specData?.error || "Không thể khởi tạo Bảng đặc tả";
-        if (typeof errMsg === "string") {
+      if (!specFallback) {
+        try {
+          const specRes = await fetch("/api/generate-spec", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(specPayload),
+            signal: abortControllerRef.current?.signal,
+          });
+
+          const specText = await specRes.text();
           try {
-            const parsed = JSON.parse(errMsg);
-            errMsg = parsed?.error?.message || parsed?.message || errMsg;
+            specData = JSON.parse(specText);
           } catch {
-            // keep string
+            specFallback = true;
+            specFallbackReason = `HTTP ${specRes.status}`;
+          }
+
+          if (!specFallback && (!specRes.ok || specData?.error)) {
+            let errMsg = specData?.error || "Không thể khởi tạo Bảng đặc tả";
+            if (typeof errMsg === "string") {
+              try {
+                const parsed = JSON.parse(errMsg);
+                errMsg = parsed?.error?.message || parsed?.message || errMsg;
+              } catch {
+                // keep string
+              }
+            }
+            if (errMsg.includes("503") || errMsg.includes("UNAVAILABLE")) {
+              errMsg = "Mô hình AI đang có lưu lượng truy cập cao. Vui lòng thử lại ngay.";
+            }
+            throw new Error(errMsg);
+          }
+        } catch (fetchErr: any) {
+          if (fetchErr?.name === "AbortError") throw fetchErr;
+          if (!specFallback && fetchErr instanceof TypeError) {
+            specFallback = true;
+            specFallbackReason = fetchErr.message || "Mất kết nối API";
+          } else if (!specFallback) {
+            throw fetchErr;
           }
         }
-        if (errMsg.includes("503") || errMsg.includes("UNAVAILABLE")) {
-          errMsg = "Mô hình AI đang có lưu lượng truy cập cao. Vui lòng thử lại ngay.";
+      }
+
+      if (specFallback) {
+        if (extractValidUserKeys(userApiKeys).length > 0) {
+          setLoadingMessage("Bước 2/4: Đang kết nối trực tiếp Google AI để lập Bảng đặc tả...");
+          specData = await generateSpecClientFallback(specPayload, abortControllerRef.current?.signal);
+        } else {
+          throw new Error(
+            `Không thể kết nối máy chủ API tạo Bảng đặc tả (${specFallbackReason || "không phản hồi JSON"}). Vui lòng nhập API Key cá nhân hoặc thử lại.`
+          );
         }
-        throw new Error(errMsg);
       }
 
       const combinedData = {
@@ -1080,88 +1127,87 @@ export default function App() {
 
     abortControllerRef.current = new AbortController();
     try {
-      const parseSafeResponse = async (res: Response, defaultErrMsg: string) => {
-        const text = await res.text();
-        let data: any = null;
+      let useDirectClientForVariant = false;
+      const requestVariantPart = async (partPayload: any, defaultErrMsg: string) => {
+        if (useDirectClientForVariant) {
+          return await generateVariantPartClientFallback(partPayload, abortControllerRef.current?.signal);
+        }
+
+        let fallbackNeeded = false;
+        let fallbackReason = "";
         try {
-          data = JSON.parse(text);
-        } catch {
-          if (text.includes("<!doctype html") || text.includes("<html")) {
-            throw new Error("Máy chủ AI đang quá tải lượt tạo đề. Vui lòng bấm 'Thử lại' trong giây lát.");
+          const res = await fetch("/api/generate-variant", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(partPayload),
+            signal: abortControllerRef.current?.signal,
+          });
+          const text = await res.text();
+          let data: any = null;
+          try {
+            data = JSON.parse(text);
+          } catch {
+            fallbackNeeded = true;
+            fallbackReason = `HTTP ${res.status}`;
           }
-          if (text && text.length < 300 && !text.includes("{")) {
-            throw new Error(text);
+
+          if (!fallbackNeeded) {
+            if (!res.ok || data?.error) {
+              let errMsg = data?.error || defaultErrMsg;
+              if (typeof errMsg === "object") {
+                errMsg = errMsg.message || JSON.stringify(errMsg);
+              }
+              if (typeof errMsg === "string" && (errMsg.includes("503") || errMsg.includes("UNAVAILABLE"))) {
+                errMsg = "Mô hình AI đang quá tải lượt truy cập. Vui lòng bấm 'Thử lại' trong giây lát.";
+              }
+              throw new Error(errMsg);
+            }
+            return data;
           }
-          throw new Error(`${defaultErrMsg}: Dữ liệu AI trả về chưa đúng cấu trúc. Vui lòng thử lại.`);
+        } catch (err: any) {
+          if (err?.name === "AbortError") throw err;
+          if (!fallbackNeeded && err instanceof TypeError) {
+            fallbackNeeded = true;
+            fallbackReason = err.message || "Mất kết nối API";
+          } else if (!fallbackNeeded) {
+            throw err;
+          }
         }
 
-        if (!res.ok || data?.error) {
-          let errMsg = data?.error || defaultErrMsg;
-          if (typeof errMsg === "object") {
-            errMsg = errMsg.message || JSON.stringify(errMsg);
-          }
-          if (typeof errMsg === "string" && (errMsg.includes("503") || errMsg.includes("UNAVAILABLE"))) {
-            errMsg = "Mô hình AI đang quá tải lượt truy cập. Vui lòng bấm 'Thử lại' trong giây lát.";
-          }
-          throw new Error(errMsg);
+        if (fallbackNeeded && extractValidUserKeys(userApiKeys).length > 0) {
+          useDirectClientForVariant = true;
+          return await generateVariantPartClientFallback(partPayload, abortControllerRef.current?.signal);
         }
-
-        return data;
+        throw new Error(`${defaultErrMsg} (${fallbackReason || "máy chủ không phản hồi JSON"}). Vui lòng thử lại.`);
       };
 
       // Biên soạn từng phần của Mã đề và truyền ngữ cảnh đồng bộ thuật ngữ & đối chiếu mã đề song song
       setLoadingMessage(`Đang biên soạn Mã đề ${codeToGen} (Phần 1: Trắc nghiệm)...`);
-      const res1 = await fetch("/api/generate-variant", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...basePayload, part: "part1" }),
-        signal: abortControllerRef.current?.signal,
-      });
-      const data1 = await parseSafeResponse(res1, `Lỗi tạo Phần 1 cho Mã đề ${codeToGen}`);
+      const data1 = await requestVariantPart(
+        { ...basePayload, part: "part1" },
+        `Lỗi tạo Phần 1 cho Mã đề ${codeToGen}`
+      );
 
       setLoadingMessage(`Đang biên soạn Mã đề ${codeToGen} (Phần 2: Đúng/Sai)...`);
-      const res2 = await fetch("/api/generate-variant", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...basePayload,
-          part: "part2",
-          existingMcq: data1.mcq || []
-        }),
-        signal: abortControllerRef.current?.signal,
-      });
-      const data2 = await parseSafeResponse(res2, `Lỗi tạo Phần 2 cho Mã đề ${codeToGen}`);
+      const data2 = await requestVariantPart(
+        { ...basePayload, part: "part2", existingMcq: data1.mcq || [] },
+        `Lỗi tạo Phần 2 cho Mã đề ${codeToGen}`
+      );
 
       let data3 = { shortAnswer: [] };
       if (isMath) {
         setLoadingMessage(`Đang biên soạn Mã đề ${codeToGen} (Phần 3: Trả lời ngắn)...`);
-        const res3 = await fetch("/api/generate-variant", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            ...basePayload,
-            part: "part3",
-            existingMcq: data1.mcq || [],
-            existingTf: data2.tf || []
-          }),
-          signal: abortControllerRef.current?.signal,
-        });
-        data3 = await parseSafeResponse(res3, `Lỗi tạo Phần 3 cho Mã đề ${codeToGen}`);
+        data3 = await requestVariantPart(
+          { ...basePayload, part: "part3", existingMcq: data1.mcq || [], existingTf: data2.tf || [] },
+          `Lỗi tạo Phần 3 cho Mã đề ${codeToGen}`
+        );
       }
 
       setLoadingMessage(`Đang biên soạn Mã đề ${codeToGen} (Phần B: Tự luận / Thực hành - Đồng bộ bài học theo Ma trận)...`);
-      const res4 = await fetch("/api/generate-variant", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...basePayload,
-          part: "part4",
-          existingMcq: data1.mcq || [],
-          existingTf: data2.tf || []
-        }),
-        signal: abortControllerRef.current?.signal,
-      });
-      const data4 = await parseSafeResponse(res4, `Lỗi tạo Phần B cho Mã đề ${codeToGen}`);
+      const data4 = await requestVariantPart(
+        { ...basePayload, part: "part4", existingMcq: data1.mcq || [], existingTf: data2.tf || [] },
+        `Lỗi tạo Phần B cho Mã đề ${codeToGen}`
+      );
 
       const newVariant = {
         code: codeToGen,
@@ -1328,40 +1374,56 @@ export default function App() {
       setError("");
 
       try {
-        const response = await fetch("/api/generate-study-guide", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            subject,
-            grade: grade || testData.grade,
-            period: period || testData.period,
-            examFormat: examFormat || testData.examFormat,
-            schoolName: schoolName.trim() || testData.schoolName || "TRƯỜNG THCS TÂN LOAN",
+        const sgPayload = {
+          subject,
+          grade: grade || testData.grade,
+          period: period || testData.period,
+          examFormat: examFormat || testData.examFormat,
+          schoolName: schoolName.trim() || testData.schoolName || "TRƯỜNG THCS TÂN LOAN",
           examTime: examTime.trim() || testData.time || "45 phút",
-            departmentName: departmentName.trim() || testData.departmentName || "XÃ HÀM YÊN",
-            schoolYear: schoolYear.trim() || testData.schoolYear || "2026 - 2027",
-            matrix: testData.matrix,
-            specification: testData.specification,
-            currentVariant: testData.examVariants?.[0] || testData,
-            referenceFiles,
-            userApiKeys,
-            userCode: currentUser?.id
-          })
-        });
+          departmentName: departmentName.trim() || testData.departmentName || "XÃ HÀM YÊN",
+          schoolYear: schoolYear.trim() || testData.schoolYear || "2026 - 2027",
+          matrix: testData.matrix,
+          specification: testData.specification,
+          currentVariant: testData.examVariants?.[0] || testData,
+          referenceFiles,
+          userApiKeys,
+          userCode: currentUser?.id
+        };
 
-        const responseText = await response.text();
         let studyGuideData: any = null;
+        let sgFallback = false;
         try {
-          studyGuideData = JSON.parse(responseText);
-        } catch {
-          if (responseText.includes("FUNCTION_INVOCATION_FAILED") || responseText.includes("server error") || responseText.includes("timeout") || responseText.includes("Timeout")) {
-            throw new Error("Lỗi phản hồi: Thời gian xử lý của AI vượt quá giới hạn phản hồi tối đa của hệ thống. Vui lòng thử lại hoặc giảm bớt số câu hỏi cần tạo.");
+          const response = await fetch("/api/generate-study-guide", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(sgPayload)
+          });
+
+          const responseText = await response.text();
+          try {
+            studyGuideData = JSON.parse(responseText);
+          } catch {
+            sgFallback = true;
           }
-          throw new Error("Lỗi phản hồi: Hệ thống máy chủ đang bận hoặc gián đoạn kết nối. Vui lòng kiểm tra lại sau giây lát.");
+
+          if (!sgFallback && (!response.ok || studyGuideData?.error)) {
+            throw new Error(studyGuideData?.error || "Không thể tạo Đề cương ôn tập.");
+          }
+        } catch (fetchErr: any) {
+          if (!sgFallback && fetchErr instanceof TypeError) {
+            sgFallback = true;
+          } else if (!sgFallback) {
+            throw fetchErr;
+          }
         }
 
-        if (!response.ok || studyGuideData?.error) {
-          throw new Error(studyGuideData?.error || "Không thể tạo Đề cương ôn tập.");
+        if (sgFallback) {
+          if (extractValidUserKeys(userApiKeys).length > 0) {
+            studyGuideData = await generateStudyGuideClientFallback(sgPayload);
+          } else {
+            throw new Error("Không thể kết nối máy chủ API tạo Đề cương ôn tập. Vui lòng nhập API Key cá nhân hoặc thử lại.");
+          }
         }
 
         await exportStudyGuideToWord(studyGuideData);

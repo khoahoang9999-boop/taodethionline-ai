@@ -1,4 +1,3 @@
-import { createServer as createViteServer } from "vite";
 import fs from "fs";
 import express from "express";
 import path from "path";
@@ -233,12 +232,19 @@ function normalizeMatrixPercentagesBackend(matrix: any[], isFinalExam: boolean =
   }));
 }
 
-// Helper: Cấu hình Model AI duy nhất của hệ thống (chỉ sử dụng gemini-3.1-flash-lite theo yêu cầu)
+// Helper: Danh sách Model AI ưu tiên (ưu tiên gemini-3.1-flash-lite, tự động dự phòng sang các model miễn phí tương đương nếu Key không hỗ trợ)
+const GEMINI_CANDIDATE_MODELS = [
+  "gemini-3.1-flash-lite",
+  "gemini-3.1-flash-lite-preview",
+  "gemini-3.5-flash-lite",
+  "gemini-2.5-flash"
+];
+
 function resolveGeminiModelName(name?: string): string {
-  return "gemini-3.1-flash-lite";
+  return GEMINI_CANDIDATE_MODELS[0];
 }
 
-let lastWorkingModel: string = "gemini-3.1-flash-lite";
+let lastWorkingModel: string = GEMINI_CANDIDATE_MODELS[0];
 let globalKeyOffset = 0;
 
 async function executeGeminiWithFailover({
@@ -272,9 +278,12 @@ async function executeGeminiWithFailover({
     rotatedPool.push({ key: cleanApiKeyString(pool[idx].key), label: pool[idx].label || `Key #${idx + 1}`, origIdx: idx });
   }
 
-  // Chỉ sử dụng duy nhất Model gemini-3.1-flash-lite theo quy định
-  const candidateModels = ["gemini-3.1-flash-lite"];
-  console.log(`[Failover Runner] Bắt đầu gọi Gemini (${candidateModels.join(", ")}) qua Pool ${pool.length} Key (Khởi đầu với Key #${startKeyIdx + 1} ${rotatedPool[0].label})...`);
+  // Put lastWorkingModel first so subsequent calls succeed immediately without 404 latency
+  const candidateModels = [
+    lastWorkingModel,
+    ...GEMINI_CANDIDATE_MODELS.filter((m) => m !== lastWorkingModel)
+  ];
+  console.log(`[Failover Runner] Bắt đầu gọi Gemini (${candidateModels.join(" -> ")}) qua Pool ${pool.length} Key (Khởi đầu với Key #${startKeyIdx + 1} ${rotatedPool[0].label})...`);
 
   let lastError: any = null;
   const invalidKeySet = new Set<string>();
@@ -344,11 +353,25 @@ async function executeGeminiWithFailover({
             errMsg.includes("API_KEY_INVALID") ||
             errMsg.includes("API key not valid") ||
             errMsg.includes("API_KEY_NOT_FOUND") ||
-            errMsg.includes("pass a valid API key");
+            errMsg.includes("pass a valid API key") ||
+            errMsg.includes("ACCESS_TOKEN_TYPE_UNSUPPORTED");
 
           if (isExplicitKeyInvalid) {
             invalidKeySet.add(keyItem.key);
-            console.warn(`[Failover Key Invalid] Key #${keyIdx + 1} (${keyLabel}) bị báo API_KEY_INVALID. Chuyển sang Key tiếp theo...`);
+            console.warn(`[Failover Key Invalid] Key #${keyIdx + 1} (${keyLabel}) không hợp lệ hoặc bị từ chối. Chuyển sang Key tiếp theo...`);
+            break;
+          }
+
+          // Immediately fall back to next model if current model is not found / unsupported for this key
+          const isModelNotFound =
+            errMsg.includes("404") ||
+            errMsg.includes("NOT_FOUND") ||
+            errMsg.includes("not found") ||
+            errMsg.includes("is not supported") ||
+            errMsg.includes("no longer available");
+
+          if (isModelNotFound) {
+            console.warn(`[Failover Model 404] Model ${modelName} không khả dụng trên Key #${keyIdx + 1}. Chuyển ngay sang model dự phòng...`);
             break;
           }
 
@@ -360,18 +383,20 @@ async function executeGeminiWithFailover({
             errMsg.includes("RESOURCE_EXHAUSTED");
 
           if (isRateLimitOrBusy) {
-            if (attempt < maxAttempts) {
-              const backoffMs = attempt * 1500 + Math.floor(Math.random() * 500);
-              console.warn(`[Failover 503/429] Key #${keyIdx + 1} bận tạm thời với Model ${modelName}. Đợi ${backoffMs}ms rồi thử lại lần ${attempt + 1}...`);
+            if (attempt < 2) {
+              const backoffMs = attempt * 1200 + Math.floor(Math.random() * 400);
+              console.warn(`[Failover 503/429] Key #${keyIdx + 1} bận tạm thời với Model ${modelName}. Đợi ${backoffMs}ms rồi thử lại...`);
               await new Promise((r) => setTimeout(r, backoffMs));
               continue;
             }
-            console.warn(`[Failover RateLimit/Busy] Key #${keyIdx + 1} với Model ${modelName} đã thử ${maxAttempts} lần. Thử model tiếp theo hoặc Key tiếp theo...`);
+            console.warn(`[Failover RateLimit/Busy] Key #${keyIdx + 1} với Model ${modelName} đang giới hạn. Chuyển model/Key tiếp theo...`);
             break;
           }
 
-          if (attempt < maxAttempts) {
-            await new Promise((r) => setTimeout(r, 800 * attempt));
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 600 * attempt));
+          } else {
+            break;
           }
         }
       }
@@ -430,9 +455,10 @@ function formatVietnameseError(err: any): string {
     msg.includes("API key not valid") ||
     msg.includes("API_KEY_NOT_FOUND") ||
     msg.includes("invalid API key") ||
-    msg.includes("pass a valid API key")
+    msg.includes("pass a valid API key") ||
+    msg.includes("ACCESS_TOKEN_TYPE_UNSUPPORTED")
   ) {
-    return "API Key không hợp lệ hoặc bị dán thiếu ký tự. Vui lòng mở 'Cài đặt API Key' (biểu tượng Key ở thanh trên cùng), xóa khoảng trắng thừa và dán lại đúng mã API Key bắt đầu bằng 'AIzaSy...' từ aistudio.google.com/apikey.";
+    return "API Key không hợp lệ hoặc bị dán sai ký tự. Vui lòng mở 'Cài đặt API Key' (biểu tượng Key ở thanh trên cùng), xóa khoảng trắng thừa và dán lại đúng mã API Key từ aistudio.google.com/apikey.";
   }
 
   if (
@@ -3044,12 +3070,12 @@ Chỉ trả về JSON thuần tuý, không có markdown hay bất kỳ lời d�
       if (cleanKey.length < 20) {
         return res.status(400).json({
           ok: false,
-          error: "API Key quá ngắn hoặc không đúng định dạng (Key chuẩn của Google bắt đầu bằng 'AIzaSy...')."
+          error: "API Key quá ngắn hoặc không đúng định dạng (Key chuẩn của Google bắt đầu bằng 'AIzaSy...' hoặc 'AQ...')."
         });
       }
 
       const client = new GoogleGenAI({ apiKey: cleanKey });
-      const testModels = ["gemini-3.1-flash-lite"];
+      const testModels = [...GEMINI_CANDIDATE_MODELS];
 
       let lastErr: any = null;
       for (const testModel of testModels) {
@@ -3071,7 +3097,8 @@ Chỉ trả về JSON thuần tuý, không có markdown hay bất kỳ lời d�
             msg.includes("API_KEY_INVALID") ||
             msg.includes("API key not valid") ||
             msg.includes("API_KEY_NOT_FOUND") ||
-            msg.includes("pass a valid API key")
+            msg.includes("pass a valid API key") ||
+            msg.includes("ACCESS_TOKEN_TYPE_UNSUPPORTED")
           ) {
             return res.status(401).json({
               ok: false,
@@ -3129,6 +3156,7 @@ async function startServer() {
 
 
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",

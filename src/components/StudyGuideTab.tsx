@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { extractValidUserKeys, generateStudyGuideClientFallback } from "../lib/client-ai-fallback";
 import { 
   BookOpen, 
   Sparkles, 
@@ -263,39 +264,55 @@ export function StudyGuideTab({
     setError("");
 
     try {
-      const response = await fetch("/api/generate-study-guide", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          subject,
-          grade,
-          period,
-          schoolName: schoolName.trim() || "TRƯỜNG THCS TÂN LOAN",
-          departmentName: departmentName.trim() || "XÃ HÀM YÊN",
-          schoolYear: schoolYear.trim() || "2026 - 2027",
-          selectedLessons: selectedLessonsList,
-          mcqCount,
-          tfCount,
-          shortAnswerCount,
-          appliedCount,
-          userApiKeys,
-          userCode: currentUser?.id
-        })
-      });
+      const sgPayload = {
+        subject,
+        grade,
+        period,
+        schoolName: schoolName.trim() || "TRƯỜNG THCS TÂN LOAN",
+        departmentName: departmentName.trim() || "XÃ HÀM YÊN",
+        schoolYear: schoolYear.trim() || "2026 - 2027",
+        selectedLessons: selectedLessonsList,
+        mcqCount,
+        tfCount,
+        shortAnswerCount,
+        appliedCount,
+        userApiKeys,
+        userCode: currentUser?.id
+      };
 
-      const responseText = await response.text();
       let data: any = null;
+      let useFallback = false;
       try {
-        data = JSON.parse(responseText);
-      } catch {
-        if (responseText.includes("FUNCTION_INVOCATION_FAILED") || responseText.includes("server error") || responseText.includes("timeout") || responseText.includes("Timeout")) {
-          throw new Error("Lỗi phản hồi máy chủ: Thời gian xử lý của AI vượt quá giới hạn phản hồi của hệ thống. Vui lòng thử lại hoặc giảm bớt số lượng bài học/câu hỏi cần tạo để tối ưu hóa tốc độ.");
+        const response = await fetch("/api/generate-study-guide", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(sgPayload)
+        });
+
+        const responseText = await response.text();
+        try {
+          data = JSON.parse(responseText);
+        } catch {
+          useFallback = true;
         }
-        throw new Error("Lỗi phản hồi máy chủ: Hệ thống đang bận hoặc gián đoạn kết nối. Vui lòng kiểm tra lại sau giây lát.");
+
+        if (!useFallback && (!response.ok || data?.error)) {
+          throw new Error(data?.error || "Không thể khởi tạo Đề cương ôn tập.");
+        }
+      } catch (fetchErr: any) {
+        if (!useFallback && fetchErr instanceof TypeError) {
+          useFallback = true;
+        } else if (!useFallback) {
+          throw fetchErr;
+        }
       }
 
-      if (!response.ok || data?.error) {
-        throw new Error(data?.error || "Không thể khởi tạo Đề cương ôn tập.");
+      if (useFallback) {
+        if (extractValidUserKeys(userApiKeys).length > 0) {
+          data = await generateStudyGuideClientFallback(sgPayload);
+        } else {
+          throw new Error("Không thể kết nối máy chủ API tạo Đề cương ôn tập. Vui lòng nhập API Key cá nhân hoặc thử lại.");
+        }
       }
 
       setStudyGuideData(data);

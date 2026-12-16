@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { Key, Plus, Trash2, Eye, EyeOff, Sparkles, Check, X, ShieldCheck, AlertCircle, ExternalLink, Edit3, User, RefreshCw, CheckCircle2, AlertTriangle, XCircle } from "lucide-react";
+import { testKeyDirectClient } from "../lib/client-ai-fallback";
 
 export interface ApiKeyItem {
   id?: string;
@@ -87,7 +88,7 @@ export default function ApiKeyModal({
     if (cleanKey.length < 20) {
       setTestingStatus((prev) => ({
         ...prev,
-        [id]: { loading: false, ok: false, message: "API Key quá ngắn hoặc không đúng định dạng (Key chuẩn của Google bắt đầu bằng 'AIzaSy...')." }
+        [id]: { loading: false, ok: false, message: "API Key quá ngắn hoặc không đúng định dạng (Key chuẩn của Google bắt đầu bằng 'AIzaSy...' hoặc 'AQ...')." }
       }));
       return;
     }
@@ -134,42 +135,14 @@ export default function ApiKeyModal({
       console.warn("Server route /api/test-key unreachable or failed, falling back to direct Google AI API verification...", serverErr);
     }
 
-    // Step 2: Direct Client-Side Fallback Verification via Google Generative Language API
-    // (Bypasses server proxy issues when running on static hosts or Cloudflare Workers)
+    // Step 2: Direct Client-Side Fallback Verification via real generateContent across supported models
     try {
-      const googleRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}`);
-      const googleData = await googleRes.json();
-
-      if (googleRes.ok && googleData && Array.isArray(googleData.models)) {
-        setTestingStatus((prev) => ({
-          ...prev,
-          [id]: { loading: false, ok: true, message: "API Key hợp lệ và kết nối trực tiếp đến Google AI Studio thành công!" }
-        }));
-      } else {
-        const errMsg = googleData?.error?.message || "";
-        if (
-          errMsg.includes("API_KEY_INVALID") ||
-          errMsg.includes("API key not valid") ||
-          errMsg.includes("pass a valid API key") ||
-          errMsg.includes("API_KEY_NOT_FOUND")
-        ) {
-          setTestingStatus((prev) => ({
-            ...prev,
-            [id]: { loading: false, ok: false, message: "API Key không hợp lệ hoặc bị dán sai ký tự. Vui lòng lấy mã Key chuẩn tại aistudio.google.com/apikey." }
-          }));
-        } else if (errMsg.includes("429") || errMsg.includes("RESOURCE_EXHAUSTED") || errMsg.includes("quota")) {
-          setTestingStatus((prev) => ({
-            ...prev,
-            [id]: { loading: false, ok: false, message: "API Key đúng định dạng nhưng đang tạm chạm giới hạn lượt gọi miễn phí (Quota 429). Vui lòng chờ ít phút hoặc nhập thêm Key dự phòng." }
-          }));
-        } else {
-          setTestingStatus((prev) => ({
-            ...prev,
-            [id]: { loading: false, ok: false, message: errMsg ? `Không thể xác thực Key: ${errMsg}` : "Không thể kết nối máy chủ để kiểm tra Key." }
-          }));
-        }
-      }
-    } catch (clientErr) {
+      const directResult = await testKeyDirectClient(cleanKey);
+      setTestingStatus((prev) => ({
+        ...prev,
+        [id]: { loading: false, ok: directResult.ok, message: directResult.message }
+      }));
+    } catch {
       setTestingStatus((prev) => ({
         ...prev,
         [id]: { loading: false, ok: false, message: "Lỗi kết nối mạng: Không thể kết nối tới Google AI Studio để kiểm tra Key." }
@@ -221,7 +194,7 @@ export default function ApiKeyModal({
     e.preventDefault();
     const validKeys = keyList.filter((k) => k.key.trim().length > 0);
     if (requireKey && validKeys.length === 0) {
-      setSubmitError("Bắt buộc nhập API Key: Vui lòng dán ít nhất 01 Gemini API Key cá nhân (bắt đầu bằng AIza...) vào ô bên dưới trước khi lưu!");
+      setSubmitError("Bắt buộc nhập API Key: Vui lòng dán ít nhất 01 Gemini API Key cá nhân (bắt đầu bằng AIza... hoặc AQ...) vào ô bên dưới trước khi lưu!");
       return;
     }
     onSave(validKeys);
@@ -410,7 +383,7 @@ export default function ApiKeyModal({
                         type={visibleKeys[item.id!] ? "text" : "password"}
                         value={item.key}
                         onChange={(e) => handleUpdateField(item.id!, "key", e.target.value)}
-                        placeholder="Nhập API Key của bạn (AIzaSy...)"
+                        placeholder="Nhập API Key của bạn (AIzaSy... hoặc AQ...)"
                         className={`w-full text-xs font-mono border rounded-lg pl-3 pr-10 py-2 bg-white text-slate-800 outline-none transition-all ${
                           testInfo?.ok === false
                             ? "border-rose-400 focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20"

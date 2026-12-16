@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { formatVietnameseError } from "../lib/error-formatter";
+import { extractValidUserKeys, regenerateQuestionClientFallback } from "../lib/client-ai-fallback";
 import { X, Sparkles, Edit3, Loader2, Check, AlertCircle, Plus, Trash2, HelpCircle, Image as ImageIcon } from "lucide-react";
 
 interface Breakdown {
@@ -173,32 +174,57 @@ export default function QuestionEditModal({
       const userApiKeys = savedKeys ? JSON.parse(savedKeys) : undefined;
       const userCode = localStorage.getItem("khaothi_account_code") || undefined;
 
-      const res = await fetch("/api/regenerate-question", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-        // subject,
-          grade,
-          period,
-          examFormat,
-          questionType,
-          questionId,
-          currentQuestion: questionData,
-          customInstruction: customPrompt.trim(),
-          matrix,
-          specification,
-          referenceFiles,
-          userApiKeys,
-          userCode
-        })
-      });
+      const regenPayload = {
+        subject: subject || "Tin học",
+        grade,
+        period,
+        examFormat,
+        questionType,
+        questionId,
+        currentQuestion: questionData,
+        customInstruction: customPrompt.trim(),
+        matrix,
+        specification,
+        referenceFiles,
+        userApiKeys,
+        userCode
+      };
 
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || "Không thể soạn lại câu hỏi.");
+      let generated: any = null;
+      let useFallback = false;
+      try {
+        const res = await fetch("/api/regenerate-question", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(regenPayload)
+        });
+
+        const rawText = await res.text();
+        try {
+          generated = JSON.parse(rawText);
+        } catch {
+          useFallback = true;
+        }
+
+        if (!useFallback && (!res.ok || generated?.error)) {
+          throw new Error(generated?.error || "Không thể soạn lại câu hỏi.");
+        }
+      } catch (fetchErr: any) {
+        if (!useFallback && fetchErr instanceof TypeError) {
+          useFallback = true;
+        } else if (!useFallback) {
+          throw fetchErr;
+        }
       }
 
-      const generated = await res.json();
+      if (useFallback) {
+        if (extractValidUserKeys(userApiKeys).length > 0) {
+          generated = await regenerateQuestionClientFallback(regenPayload);
+        } else {
+          throw new Error("Không thể kết nối máy chủ API soạn lại câu hỏi. Vui lòng nhập API Key cá nhân hoặc thử lại.");
+        }
+      }
+
       setAiPreviewData(generated);
     } catch (err: any) {
       setAiError(formatVietnameseError(err));
