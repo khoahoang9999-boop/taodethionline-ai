@@ -23,7 +23,10 @@ import {
   ChevronDown,
   ChevronRight,
   ExternalLink,
-  Edit3
+  Edit3,
+  Split,
+  Loader2,
+  Wand2
 } from "lucide-react";
 import { ALL_TEXTBOOKS, Lesson } from "../data/textbooks";
 import { ALL_MATH_TEXTBOOKS } from "../data/math";
@@ -35,7 +38,8 @@ import {
   getAllSubjectCatalogLessons,
   exportPpctAsJson
 } from "../lib/ppctClient";
-import { parsePpctLessonsFromExcel, extractSmartTextFromExcel } from "../lib/excel-parser";
+import { parsePpctLessonsFromExcel, extractSmartTextFromExcel, extractLessonKey } from "../lib/excel-parser";
+import { scanPpctClientFallback } from "../lib/client-ai-fallback";
 
 export interface CustomLessonConfig {
   id: string;
@@ -46,6 +50,7 @@ export interface CustomLessonConfig {
   periods: number;
   selected: boolean;
   halfGroup: "firstHalf" | "secondHalf";
+  splitNote?: string;
 }
 
 export interface ScopeConfigData {
@@ -68,6 +73,9 @@ interface ScopeConfigModalProps {
   period: string;
   scopeConfig: ScopeConfigData;
   onSaveScope: (newConfig: ScopeConfigData) => void;
+  referenceFiles?: { base64: string; mimeType: string; name: string }[];
+  userApiKeys?: any[];
+  userCode?: string;
 }
 
 const STANDARD_CURRICULUM_MAP: Record<
@@ -270,8 +278,8 @@ export function isScopeMatchingSelection(
   const expectedPrefix = cleanSubject === "Toán học" ? `m${cleanGrade}_` : `g${cleanGrade}_`;
   const allItems = [...firstList, ...secondList];
   for (const item of allItems) {
-    const baseId = String(item.id || "").split("_").slice(0, 2).join("_") + "_";
-    if (/^[gm][6-9]_/.test(baseId) && baseId !== expectedPrefix) {
+    const prefixMatch = String(item.id || "").match(/^([gm][6-9]_)/);
+    if (prefixMatch && prefixMatch[1] !== expectedPrefix) {
       return false;
     }
   }
@@ -339,7 +347,10 @@ export default function ScopeConfigModal({
   grade,
   period,
   scopeConfig,
-  onSaveScope
+  onSaveScope,
+  referenceFiles = [],
+  userApiKeys = [],
+  userCode
 }: ScopeConfigModalProps) {
   const isCuoiKy = period.includes("Cuối");
 
@@ -369,6 +380,10 @@ export default function ScopeConfigModal({
   const [showSavePresetModal, setShowSavePresetModal] = useState<boolean>(false);
   const [savePresetName, setSavePresetName] = useState<string>("");
   const [saveSuccessNotice, setSaveSuccessNotice] = useState<string>("");
+
+  // AI PPCT Scan state
+  const [isAiScanningPpct, setIsAiScanningPpct] = useState<boolean>(false);
+  const [aiScanError, setAiScanError] = useState<string>("");
 
   // Saved PPCT Library List
   const [savedPresets, setSavedPresets] = useState<SavedPpctRecord[]>([]);
@@ -455,26 +470,99 @@ export default function ScopeConfigModal({
     }
   };
 
+  // Helper to check if a lesson is split across both halves (e.g., Bài 12: 1t nửa đầu + 2t nửa sau)
+  const getSplitPartner = (listType: "first" | "second", item: CustomLessonConfig): CustomLessonConfig | undefined => {
+    const key = extractLessonKey(item.name);
+    const otherList = listType === "first" ? secondHalf : firstHalf;
+    return otherList.find((l) => extractLessonKey(l.name) === key || l.name.trim().toLowerCase() === item.name.trim().toLowerCase());
+  };
+
+  // Split a lesson across BOTH halves flexibly (e.g. 3 tiết -> 1 tiết nửa đầu + 2 tiết nửa sau)
+  const handleSplitLessonAcrossHalves = (fromGroup: "first" | "second", item: CustomLessonConfig) => {
+    setMode("custom");
+    const partner = getSplitPartner(fromGroup, item);
+    if (partner) {
+      setSaveSuccessNotice(`"${item.name}" đã có mặt ở cả 2 nửa kỳ (${fromGroup === "first" ? item.periods : partner.periods} tiết nửa đầu + ${fromGroup === "second" ? item.periods : partner.periods} tiết nửa sau). Bạn có thể chỉnh số tiết trực tiếp ở mỗi bên.`);
+      setTimeout(() => setSaveSuccessNotice(""), 4500);
+      return;
+    }
+
+    const totalP = Math.max(1, item.periods || 2);
+    const firstP = totalP >= 2 ? 1 : 1;
+    const secondP = totalP >= 2 ? totalP - 1 : 1;
+    const cleanBaseId = item.id.replace(/_(first|second)(_\d+)?$/, "");
+    const ts = Date.now().toString().slice(-4);
+
+    if (fromGroup === "first") {
+      setFirstHalf((prev) =>
+        prev.map((l) =>
+          l.id === item.id
+            ? { ...l, periods: firstP, selected: true, splitNote: `Phần nửa đầu (${firstP} tiết)` }
+            : l
+        )
+      );
+      const partnerItem: CustomLessonConfig = {
+        ...item,
+        id: `${cleanBaseId}_second_${ts}`,
+        periods: secondP,
+        selected: true,
+        halfGroup: "secondHalf",
+        splitNote: `Phần nửa sau (${secondP} tiết)`,
+      };
+      setSecondHalf((prev) => [partnerItem, ...prev]);
+      setSaveSuccessNotice(`Đã chia "${item.name}" sang cả 2 nửa kỳ: ${firstP} tiết Nửa đầu + ${secondP} tiết Nửa sau!`);
+    } else {
+      setSecondHalf((prev) =>
+        prev.map((l) =>
+          l.id === item.id
+            ? { ...l, periods: secondP, selected: true, splitNote: `Phần nửa sau (${secondP} tiết)` }
+            : l
+        )
+      );
+      const partnerItem: CustomLessonConfig = {
+        ...item,
+        id: `${cleanBaseId}_first_${ts}`,
+        periods: firstP,
+        selected: true,
+        halfGroup: "firstHalf",
+        splitNote: `Phần nửa đầu (${firstP} tiết)`,
+      };
+      setFirstHalf((prev) => [...prev, partnerItem]);
+      setSaveSuccessNotice(`Đã chia "${item.name}" sang cả 2 nửa kỳ: ${firstP} tiết Nửa đầu + ${secondP} tiết Nửa sau!`);
+    }
+    setTimeout(() => setSaveSuccessNotice(""), 4500);
+  };
+
   const handleMoveLessonToOtherGroup = (fromGroup: "first" | "second", item: CustomLessonConfig) => {
     setMode("custom");
+    const key = extractLessonKey(item.name);
     if (fromGroup === "first") {
       setFirstHalf(prev => prev.filter(l => l.id !== item.id));
-      const movedItem: CustomLessonConfig = {
-        ...item,
-        halfGroup: "secondHalf",
-        id: item.id.replace("_first", "") + "_second"
-      };
-      if (!secondHalf.some(l => l.name === item.name)) {
+      const existing = secondHalf.find(l => extractLessonKey(l.name) === key || l.name === item.name);
+      if (existing) {
+        // Merge periods into existing second-half entry
+        setSecondHalf(prev => prev.map(l => l.id === existing.id ? { ...l, periods: Math.min(20, (l.periods || 1) + (item.periods || 1)), splitNote: undefined } : l));
+      } else {
+        const movedItem: CustomLessonConfig = {
+          ...item,
+          halfGroup: "secondHalf",
+          splitNote: undefined,
+          id: `${item.id.replace(/_(first|second)(_\d+)?$/, "")}_second_${Date.now().toString().slice(-4)}`
+        };
         setSecondHalf(prev => [...prev, movedItem]);
       }
     } else {
       setSecondHalf(prev => prev.filter(l => l.id !== item.id));
-      const movedItem: CustomLessonConfig = {
-        ...item,
-        halfGroup: "firstHalf",
-        id: item.id.replace("_second", "") + "_first"
-      };
-      if (!firstHalf.some(l => l.name === item.name)) {
+      const existing = firstHalf.find(l => extractLessonKey(l.name) === key || l.name === item.name);
+      if (existing) {
+        setFirstHalf(prev => prev.map(l => l.id === existing.id ? { ...l, periods: Math.min(20, (l.periods || 1) + (item.periods || 1)), splitNote: undefined } : l));
+      } else {
+        const movedItem: CustomLessonConfig = {
+          ...item,
+          halfGroup: "firstHalf",
+          splitNote: undefined,
+          id: `${item.id.replace(/_(first|second)(_\d+)?$/, "")}_first_${Date.now().toString().slice(-4)}`
+        };
         setFirstHalf(prev => [...prev, movedItem]);
       }
     }
@@ -499,11 +587,47 @@ export default function ScopeConfigModal({
     }
   };
 
-  // Add lesson from Catalog
-  const handleAddLessonFromCatalog = (lesson: Lesson, targetGroup: "first" | "second", defaultPeriods: number = 2) => {
+  // Add lesson from Catalog (supports adding to first, second, or split across both halves)
+  const handleAddLessonFromCatalog = (lesson: Lesson, targetGroup: "first" | "second" | "both", defaultPeriods: number = 2) => {
     setMode("custom");
+    const ts = Date.now().toString().slice(-4);
+    if (targetGroup === "both") {
+      const totalP = Math.max(2, defaultPeriods || 2);
+      const firstP = 1;
+      const secondP = Math.max(1, totalP - 1);
+      if (!firstHalf.some(l => extractLessonKey(l.name) === extractLessonKey(lesson.name))) {
+        setFirstHalf(prev => [...prev, {
+          id: `${lesson.id}_first_${ts}`,
+          lessonNumber: lesson.lessonNumber || "Bài học",
+          name: lesson.name,
+          topicId: lesson.topicId,
+          topicName: lesson.topicName,
+          periods: firstP,
+          selected: true,
+          halfGroup: "firstHalf",
+          splitNote: `Phần nửa đầu (${firstP} tiết)`
+        }]);
+      }
+      if (!secondHalf.some(l => extractLessonKey(l.name) === extractLessonKey(lesson.name))) {
+        setSecondHalf(prev => [...prev, {
+          id: `${lesson.id}_second_${ts}`,
+          lessonNumber: lesson.lessonNumber || "Bài học",
+          name: lesson.name,
+          topicId: lesson.topicId,
+          topicName: lesson.topicName,
+          periods: secondP,
+          selected: true,
+          halfGroup: "secondHalf",
+          splitNote: `Phần nửa sau (${secondP} tiết)`
+        }]);
+      }
+      setSaveSuccessNotice(`Đã thêm & chia "${lesson.name}" vào cả 2 nửa kỳ (${firstP} tiết nửa đầu + ${secondP} tiết nửa sau).`);
+      setTimeout(() => setSaveSuccessNotice(""), 4000);
+      return;
+    }
+
     const newItem: CustomLessonConfig = {
-      id: `${lesson.id}_${targetGroup}_${Date.now().toString().slice(-4)}`,
+      id: `${lesson.id}_${targetGroup}_${ts}`,
       lessonNumber: lesson.lessonNumber || "Bài học",
       name: lesson.name,
       topicId: lesson.topicId,
@@ -514,11 +638,11 @@ export default function ScopeConfigModal({
     };
 
     if (targetGroup === "first") {
-      if (!firstHalf.some(l => l.name === lesson.name)) {
+      if (!firstHalf.some(l => extractLessonKey(l.name) === extractLessonKey(lesson.name))) {
         setFirstHalf(prev => [...prev, newItem]);
       }
     } else {
-      if (!secondHalf.some(l => l.name === lesson.name)) {
+      if (!secondHalf.some(l => extractLessonKey(l.name) === extractLessonKey(lesson.name))) {
         setSecondHalf(prev => [...prev, newItem]);
       }
     }
@@ -644,7 +768,90 @@ export default function ScopeConfigModal({
     e.target.value = "";
   };
 
-  // Handle Excel (.xlsx / .xls) Smart Import
+  // AI Smart Scan PPCT from uploaded file(s) (.xlsx, .docx, .pdf, .txt) or pasted text
+  const runAiScanPpct = async (filesToScan: { base64: string; mimeType: string; name: string }[], rawTextToScan = "") => {
+    if ((!filesToScan || filesToScan.length === 0) && !rawTextToScan.trim()) {
+      setAiScanError("Chưa có tệp PPCT hoặc văn bản để AI quét.");
+      return;
+    }
+    setIsAiScanningPpct(true);
+    setAiScanError("");
+    try {
+      const payload = {
+        subject,
+        grade,
+        period,
+        referenceFiles: filesToScan,
+        rawText: rawTextToScan,
+        userApiKeys,
+        userCode,
+      };
+      let data: any = null;
+      try {
+        const res = await fetch("/api/scan-ppct", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const text = await res.text();
+        let parsed: any = null;
+        try {
+          parsed = text ? JSON.parse(text) : null;
+        } catch {
+          parsed = null;
+        }
+        if (res.ok && parsed && (parsed.firstHalfLessons?.length > 0 || parsed.secondHalfLessons?.length > 0)) {
+          data = parsed;
+        } else {
+          data = await scanPpctClientFallback(payload);
+        }
+      } catch {
+        data = await scanPpctClientFallback(payload);
+      }
+
+      if (data && (data.firstHalfLessons?.length > 0 || data.secondHalfLessons?.length > 0)) {
+        const nextFirst = data.firstHalfLessons || [];
+        const nextSecond = isCuoiKy ? (data.secondHalfLessons || []) : [];
+        setMode("custom");
+        setFirstHalf(nextFirst);
+        setSecondHalf(nextSecond);
+        const firstKeys = new Set(nextFirst.map((l: any) => extractLessonKey(l.name)));
+        const splitCount = nextSecond.filter((l: any) => firstKeys.has(extractLessonKey(l.name))).length;
+        const splitSuffix = splitCount > 0 ? ` (phát hiện ${splitCount} bài chia tiết 2 nửa kỳ)` : "";
+        setSaveSuccessNotice(`✨ ${data.summary || `AI đã quét chuẩn ${nextFirst.length + nextSecond.length} mục bài học`}${splitSuffix}`);
+        setActiveTab("interactive");
+        setTimeout(() => setSaveSuccessNotice(""), 7000);
+      } else {
+        setAiScanError("AI không trích xuất được danh sách bài học từ tài liệu này. Thầy/cô vui lòng kiểm tra lại file.");
+      }
+    } catch (err: any) {
+      setAiScanError(err?.message || "Có lỗi khi AI quét tệp PPCT. Vui lòng kiểm tra API Key hoặc thử lại.");
+    } finally {
+      setIsAiScanningPpct(false);
+    }
+  };
+
+  const handleAiScanFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async (evt) => {
+      try {
+        const buffer = evt.target?.result as ArrayBuffer;
+        if (!buffer) return;
+        const base64 = btoa(
+          new Uint8Array(buffer).reduce((data, byte) => data + String.fromCharCode(byte), "")
+        );
+        await runAiScanPpct([{ base64, mimeType: file.type || "application/octet-stream", name: file.name }]);
+      } catch {
+        setAiScanError("Không đọc được file PPCT vừa chọn.");
+      }
+    };
+    reader.readAsArrayBuffer(file);
+    e.target.value = "";
+  };
+
+  // Handle Excel (.xlsx / .xls) Smart Import (Instant offline parser preserving midterm split)
   const handleImportExcel = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -655,10 +862,10 @@ export default function ScopeConfigModal({
         const buffer = evt.target?.result as ArrayBuffer;
         if (!buffer) return;
 
-        const parseRes = parsePpctLessonsFromExcel(buffer, subject, grade);
+        const parseRes = parsePpctLessonsFromExcel(buffer, subject, grade, period);
 
         if (parseRes.totalLessons === 0) {
-          alert("Không nhận diện được danh sách bài học trong file Excel. Vui lòng kiểm tra lại cấu trúc cột trong file.");
+          setAiScanError("Không nhận diện được cấu trúc bảng Excel trực tiếp. Hãy thử nút 'AI Quét PPCT chuẩn' để AI đọc hiểu tự động!");
           return;
         }
 
@@ -686,10 +893,17 @@ export default function ScopeConfigModal({
         handleApplyPreset(saved);
         loadSavedPresets();
         setActiveTab("interactive");
-        alert(`Đã nhận diện và trích xuất thành công ${parseRes.totalLessons} bài học (${parseRes.totalPeriods} tiết) từ file Excel ${file.name}!`);
+        const splitInfo =
+          parseRes.splitLessonNames && parseRes.splitLessonNames.length > 0
+            ? ` • Phát hiện bài chia 2 nửa kỳ: ${parseRes.splitLessonNames.join(", ")}`
+            : "";
+        setSaveSuccessNotice(
+          `Đã trích xuất ${parseRes.totalLessons} mục bài (${parseRes.totalPeriods} tiết) từ ${file.name}${splitInfo}`
+        );
+        setTimeout(() => setSaveSuccessNotice(""), 6000);
       } catch (err) {
         console.error("Lỗi import Excel:", err);
-        alert("Có lỗi khi đọc và phân tích file Excel. Vui lòng kiểm tra định dạng file.");
+        setAiScanError("Có lỗi khi đọc file Excel. Thầy/cô có thể dùng nút 'AI Quét PPCT chuẩn' để AI phân tích.");
       }
     };
     reader.readAsArrayBuffer(file);
@@ -767,7 +981,23 @@ export default function ScopeConfigModal({
             </div>
             <button
               onClick={() => setSaveSuccessNotice("")}
-              className="text-emerald-700 hover:text-emerald-900 text-xs font-bold"
+              className="text-emerald-700 hover:text-emerald-900 text-xs font-bold cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
+        {/* AI Scan Error Banner */}
+        {aiScanError && (
+          <div className="bg-rose-50 border-b border-rose-200 px-5 py-2.5 text-rose-900 text-xs font-semibold flex items-center justify-between shrink-0 animate-in fade-in">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+              <span>{aiScanError}</span>
+            </div>
+            <button
+              onClick={() => setAiScanError("")}
+              className="text-rose-700 hover:text-rose-900 text-xs font-bold cursor-pointer"
             >
               ✕
             </button>
@@ -1026,9 +1256,20 @@ export default function ScopeConfigModal({
                   className="w-full text-xs font-mono p-3.5 border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none leading-relaxed bg-slate-50/50"
                 />
               </div>
-              <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 p-3 rounded-xl flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
-                <span>Nội dung ghi chú này sẽ được chuyển trực tiếp vào AI để định hướng chính xác kiến thức và số tiết trong Ma trận và Đề thi.</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 p-2.5 rounded-xl flex items-center gap-2 flex-1">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
+                  <span>Gợi ý: Có thể ghi rõ bài chia tiết như <strong>"Bài 12. Hình bình hành: 1 tiết nửa đầu, 2 tiết nửa sau"</strong> rồi bấm AI Quét để tự động chia bảng!</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={isAiScanningPpct || !quickInputText.trim()}
+                  onClick={() => runAiScanPpct([], quickInputText)}
+                  className="px-4 py-2.5 bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-xs transition-all cursor-pointer flex items-center gap-1.5 shrink-0"
+                >
+                  {isAiScanningPpct ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
+                  <span>{isAiScanningPpct ? "AI đang phân tích..." : "AI Quét văn bản vào bảng PPCT"}</span>
+                </button>
               </div>
             </div>
           )}
@@ -1037,16 +1278,35 @@ export default function ScopeConfigModal({
           {activeTab === "interactive" && (
             <div className="space-y-4">
               
-              {/* Action Toolbar to Add Lessons */}
+              {/* Action Toolbar to Add Lessons & AI Scan PPCT */}
               <div className="bg-white border border-blue-200/80 rounded-xl p-3 shadow-xs flex flex-wrap items-center justify-between gap-2.5">
                 <div className="flex items-center gap-2">
                   <span className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
                     <BookOpen className="w-4 h-4 text-blue-600" />
-                    <span>Thêm bài vào PPCT:</span>
+                    <span>Bố trí bài & Quét PPCT:</span>
                   </span>
                 </div>
 
                 <div className="flex items-center gap-2 flex-wrap">
+                  <label className={`px-3 py-1.5 bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white rounded-lg text-xs font-bold transition-all shadow-xs cursor-pointer flex items-center gap-1.5 ${isAiScanningPpct ? "opacity-60 pointer-events-none" : ""}`}>
+                    {isAiScanningPpct ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
+                    <span>{isAiScanningPpct ? "AI đang quét PPCT..." : "✨ AI Quét PPCT chuẩn (.xlsx, .docx, .pdf)"}</span>
+                    <input type="file" accept=".xlsx,.xls,.docx,.pdf,.txt,.csv" onChange={handleAiScanFileInput} className="hidden" />
+                  </label>
+
+                  {referenceFiles.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={isAiScanningPpct}
+                      onClick={() => runAiScanPpct(referenceFiles)}
+                      className="px-3 py-1.5 bg-violet-100 hover:bg-violet-200 text-violet-900 border border-violet-300 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                      title="Dùng AI phân tích lại tệp PPCT đã tải ở màn hình Cấu hình"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-violet-700" />
+                      <span>Quét lại tệp đã tải ({referenceFiles.length})</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => {
@@ -1056,12 +1316,12 @@ export default function ScopeConfigModal({
                     className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold transition-all shadow-xs cursor-pointer flex items-center gap-1.5"
                   >
                     <Plus className="w-3.5 h-3.5" />
-                    <span>➕ Chọn bài từ Phụ lục SGK</span>
+                    <span>Chọn bài từ Phụ lục SGK</span>
                   </button>
 
                   <label className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-all shadow-xs cursor-pointer flex items-center gap-1.5">
                     <Upload className="w-3.5 h-3.5" />
-                    <span>📥 Nhập từ file Excel PPCT (.xlsx)</span>
+                    <span>Nhập nhanh Excel</span>
                     <input type="file" accept=".xlsx,.xls" onChange={handleImportExcel} className="hidden" />
                   </label>
 
@@ -1074,10 +1334,19 @@ export default function ScopeConfigModal({
                     className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5"
                   >
                     <Edit3 className="w-3.5 h-3.5 text-slate-600" />
-                    <span>Tự gõ bài mới / Chuyên đề</span>
+                    <span>Tự gõ bài mới</span>
                   </button>
                 </div>
               </div>
+
+              {isCuoiKy && (
+                <div className="bg-violet-50/80 border border-violet-200 rounded-xl px-3.5 py-2 text-[11px] text-violet-900 flex items-center gap-2">
+                  <Split className="w-4 h-4 text-violet-600 shrink-0" />
+                  <span>
+                    <strong>Bố trí linh động bài học chia 2 nửa kỳ:</strong> Nếu 1 bài có tiết ở cả Nửa đầu và Nửa sau (VD: <em>Bài 12. Hình bình hành</em>: 1 tiết nửa đầu + 2 tiết nửa sau), bấm biểu tượng <strong className="inline-flex items-center gap-0.5 px-1 py-0.2 bg-violet-100 rounded border border-violet-300">Chia 2 kỳ</strong> trên dòng bài đó hoặc dùng <strong>AI Quét PPCT chuẩn</strong> để tự động tách đúng số tiết từng nửa.
+                  </span>
+                </div>
+              )}
 
               {/* Scope Columns */}
               {!isCuoiKy ? (
@@ -1261,12 +1530,17 @@ export default function ScopeConfigModal({
                           </button>
                         </div>
                       ) : (
-                        firstHalf.map((lesson) => (
+                        firstHalf.map((lesson) => {
+                          const partner = getSplitPartner("first", lesson);
+                          const totalSplitPeriods = partner ? (lesson.periods || 1) + (partner.periods || 1) : 0;
+                          return (
                           <div
                             key={lesson.id}
                             className={`p-2 rounded-xl border transition-all flex items-center justify-between gap-2 ${
                               lesson.selected
-                                ? "bg-blue-50/80 border-blue-300 text-blue-950 shadow-2xs"
+                                ? partner
+                                  ? "bg-violet-50/70 border-violet-300 text-blue-950 shadow-2xs"
+                                  : "bg-blue-50/80 border-blue-300 text-blue-950 shadow-2xs"
                                 : "bg-slate-50 border-slate-200 text-slate-400 opacity-60 hover:opacity-100"
                             }`}
                           >
@@ -1278,11 +1552,21 @@ export default function ScopeConfigModal({
                                 className="w-3.5 h-3.5 text-blue-600 rounded border-slate-300 focus:ring-blue-500 cursor-pointer shrink-0"
                               />
                               <div className="min-w-0">
-                                <p className="text-xs font-bold truncate">
-                                  {lesson.name}
-                                </p>
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <p className="text-xs font-bold truncate">
+                                    {lesson.name}
+                                  </p>
+                                  {partner && (
+                                    <span
+                                      className="text-[9.5px] font-bold bg-violet-100 text-violet-800 border border-violet-300 px-1.5 py-0.2 rounded shrink-0"
+                                      title={`Bài chia 2 nửa kỳ: ${lesson.periods} tiết nửa đầu + ${partner.periods} tiết nửa sau = ${totalSplitPeriods} tiết`}
+                                    >
+                                      Chia 2 kỳ ({lesson.periods}+{partner.periods}t)
+                                    </span>
+                                  )}
+                                </div>
                                 <p className="text-[9.5px] text-slate-500 truncate">
-                                  {lesson.topicName}
+                                  {lesson.topicName}{lesson.splitNote ? ` • ${lesson.splitNote}` : ""}
                                 </p>
                               </div>
                             </label>
@@ -1319,9 +1603,22 @@ export default function ScopeConfigModal({
 
                               <button
                                 type="button"
+                                onClick={() => handleSplitLessonAcrossHalves("first", lesson)}
+                                className={`p-1 rounded transition-colors cursor-pointer ${
+                                  partner
+                                    ? "text-violet-700 bg-violet-100 border border-violet-300"
+                                    : "text-slate-500 hover:text-violet-700 bg-slate-100 hover:bg-violet-50"
+                                }`}
+                                title={partner ? "Bài đã được chia ở cả 2 nửa kỳ" : "Chia tiết bài này sang cả Nửa sau kỳ (VD: 1t nửa đầu + 2t nửa sau)"}
+                              >
+                                <Split className="w-3.5 h-3.5" />
+                              </button>
+
+                              <button
+                                type="button"
                                 onClick={() => handleMoveLessonToOtherGroup("first", lesson)}
                                 className="p-1 text-slate-400 hover:text-emerald-700 rounded bg-slate-100 hover:bg-emerald-50 transition-colors cursor-pointer"
-                                title="Chuyển sang Nửa sau kỳ (70%)"
+                                title={partner ? "Gộp toàn bộ tiết sang Nửa sau kỳ" : "Chuyển hẳn sang Nửa sau kỳ (70%)"}
                               >
                                 <ArrowRightLeft className="w-3.5 h-3.5" />
                               </button>
@@ -1330,13 +1627,14 @@ export default function ScopeConfigModal({
                                 type="button"
                                 onClick={() => handleRemoveLesson("first", lesson.id)}
                                 className="p-1 text-slate-400 hover:text-red-600 rounded bg-slate-100 hover:bg-red-50 transition-colors cursor-pointer"
-                                title="Xóa bài"
+                                title="Xóa bài khỏi Nửa đầu kỳ"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
                             </div>
                           </div>
-                        ))
+                          );
+                        })
                       )}
                     </div>
                   </div>
@@ -1392,12 +1690,17 @@ export default function ScopeConfigModal({
                           </button>
                         </div>
                       ) : (
-                        secondHalf.map((lesson) => (
+                        secondHalf.map((lesson) => {
+                          const partner = getSplitPartner("second", lesson);
+                          const totalSplitPeriods = partner ? (partner.periods || 1) + (lesson.periods || 1) : 0;
+                          return (
                           <div
                             key={lesson.id}
                             className={`p-2 rounded-xl border transition-all flex items-center justify-between gap-2 ${
                               lesson.selected
-                                ? "bg-emerald-50/80 border-emerald-300 text-emerald-950 shadow-2xs"
+                                ? partner
+                                  ? "bg-violet-50/70 border-violet-300 text-emerald-950 shadow-2xs"
+                                  : "bg-emerald-50/80 border-emerald-300 text-emerald-950 shadow-2xs"
                                 : "bg-slate-50 border-slate-200 text-slate-400 opacity-60 hover:opacity-100"
                             }`}
                           >
@@ -1409,11 +1712,21 @@ export default function ScopeConfigModal({
                                 className="w-3.5 h-3.5 text-emerald-600 rounded border-slate-300 focus:ring-emerald-500 cursor-pointer shrink-0"
                               />
                               <div className="min-w-0">
-                                <p className="text-xs font-bold truncate">
-                                  {lesson.name}
-                                </p>
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <p className="text-xs font-bold truncate">
+                                    {lesson.name}
+                                  </p>
+                                  {partner && (
+                                    <span
+                                      className="text-[9.5px] font-bold bg-violet-100 text-violet-800 border border-violet-300 px-1.5 py-0.2 rounded shrink-0"
+                                      title={`Bài chia 2 nửa kỳ: ${partner.periods} tiết nửa đầu + ${lesson.periods} tiết nửa sau = ${totalSplitPeriods} tiết`}
+                                    >
+                                      Chia 2 kỳ ({partner.periods}+{lesson.periods}t)
+                                    </span>
+                                  )}
+                                </div>
                                 <p className="text-[9.5px] text-slate-500 truncate">
-                                  {lesson.topicName}
+                                  {lesson.topicName}{lesson.splitNote ? ` • ${lesson.splitNote}` : ""}
                                 </p>
                               </div>
                             </label>
@@ -1450,9 +1763,22 @@ export default function ScopeConfigModal({
 
                               <button
                                 type="button"
+                                onClick={() => handleSplitLessonAcrossHalves("second", lesson)}
+                                className={`p-1 rounded transition-colors cursor-pointer ${
+                                  partner
+                                    ? "text-violet-700 bg-violet-100 border border-violet-300"
+                                    : "text-slate-500 hover:text-violet-700 bg-slate-100 hover:bg-violet-50"
+                                }`}
+                                title={partner ? "Bài đã được chia ở cả 2 nửa kỳ" : "Chia tiết bài này sang cả Nửa đầu kỳ (VD: 1t nửa đầu + 2t nửa sau)"}
+                              >
+                                <Split className="w-3.5 h-3.5" />
+                              </button>
+
+                              <button
+                                type="button"
                                 onClick={() => handleMoveLessonToOtherGroup("second", lesson)}
                                 className="p-1 text-slate-400 hover:text-blue-700 rounded bg-slate-100 hover:bg-blue-50 transition-colors cursor-pointer"
-                                title="Chuyển sang Nửa đầu kỳ (30%)"
+                                title={partner ? "Gộp toàn bộ tiết sang Nửa đầu kỳ" : "Chuyển hẳn sang Nửa đầu kỳ (30%)"}
                               >
                                 <ArrowRightLeft className="w-3.5 h-3.5" />
                               </button>
@@ -1461,13 +1787,14 @@ export default function ScopeConfigModal({
                                 type="button"
                                 onClick={() => handleRemoveLesson("second", lesson.id)}
                                 className="p-1 text-slate-400 hover:text-red-600 rounded bg-slate-100 hover:bg-red-50 transition-colors cursor-pointer"
-                                title="Xóa bài"
+                                title="Xóa bài khỏi Nửa sau kỳ"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
                             </div>
                           </div>
-                        ))
+                          );
+                        })
                       )}
                     </div>
                   </div>
@@ -1583,8 +1910,9 @@ export default function ScopeConfigModal({
 
                     <div className="divide-y divide-slate-100 p-1">
                       {filteredLessons.map((lesson) => {
-                        const inFirst = firstHalf.some(l => l.name === lesson.name);
-                        const inSecond = secondHalf.some(l => l.name === lesson.name);
+                        const lessonKey = extractLessonKey(lesson.name);
+                        const inFirst = firstHalf.some(l => extractLessonKey(l.name) === lessonKey);
+                        const inSecond = secondHalf.some(l => extractLessonKey(l.name) === lessonKey);
 
                         return (
                           <div key={lesson.id} className="p-2.5 flex items-center justify-between gap-3 hover:bg-blue-50/40 rounded-lg transition-colors">
@@ -1642,6 +1970,18 @@ export default function ScopeConfigModal({
                                   >
                                     {inSecond ? "✓ Nửa sau" : "+ Nửa sau"}
                                   </button>
+
+                                  {(!inFirst || !inSecond) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleAddLessonFromCatalog(lesson, "both", lesson.periods || 2)}
+                                      className="px-2 py-1 text-[11px] font-bold rounded transition-all cursor-pointer bg-violet-600 hover:bg-violet-700 text-white flex items-center gap-1"
+                                      title="Chia bài này vào cả 2 nửa kỳ (VD: 1 tiết nửa đầu + phần còn lại ở nửa sau)"
+                                    >
+                                      <Split className="w-3 h-3" />
+                                      <span>Chia 2 kỳ</span>
+                                    </button>
+                                  )}
                                 </div>
                               )}
                             </div>

@@ -12,7 +12,8 @@ import {
   generateMatrixClientFallback,
   generateSpecClientFallback,
   generateVariantPartClientFallback,
-  generateStudyGuideClientFallback
+  generateStudyGuideClientFallback,
+  scanPpctClientFallback
 } from "./lib/client-ai-fallback";
 import { 
   FileText, 
@@ -64,7 +65,7 @@ import ScopeConfigModal, {
   getMatchingScopeForSelection,
   isScopeMatchingSelection,
 } from "./components/ScopeConfigModal";
-import { parsePpctLessonsFromExcel } from "./lib/excel-parser";
+import { parsePpctLessonsFromExcel, extractLessonKey } from "./lib/excel-parser";
 import ConfigTab from "./components/ConfigTab";
 import ExamWorkspace from "./components/ExamWorkspace";
 import AccountManagementTab from "./components/AccountManagementTab";
@@ -176,6 +177,8 @@ export default function App() {
   });
 
   const [referenceFiles, setReferenceFiles] = useState<{ base64: string; mimeType: string; name: string }[]>([]);
+  const [isScanningPpct, setIsScanningPpct] = useState<boolean>(false);
+  const [scanPpctNotice, setScanPpctNotice] = useState<string>("");
 
   // Manual Scope Configuration State
   const [scopeConfig, setScopeConfig] = useState<ScopeConfigData>(() => {
@@ -730,23 +733,13 @@ export default function App() {
          return;
       }
 
-      // If teacher uploads an Excel PPCT file (.xlsx, .xls), automatically parse and apply lessons to scopeConfig
+      // If teacher uploads an Excel PPCT file (.xlsx, .xls), automatically parse and preserve midterm split
       if (/\.(xlsx|xls)$/i.test(file.name)) {
         file.arrayBuffer().then((buffer) => {
-          const result = parsePpctLessonsFromExcel(buffer, subject, grade);
-          const lessons = [...(result.firstHalfLessons || []), ...(result.secondHalfLessons || [])];
-          if (lessons && lessons.length > 0) {
-            const isCuoiKyPeriod = period && period.includes("Cuối");
-            let firstHalfLessons = lessons;
-            let secondHalfLessons: typeof lessons = [];
-            if (isCuoiKyPeriod && lessons.length > 2) {
-              const splitIndex = Math.max(1, Math.floor(lessons.length / 2));
-              firstHalfLessons = lessons.slice(0, splitIndex);
-              secondHalfLessons = lessons.slice(splitIndex).map((item, idx) => ({
-                ...item,
-                id: `excel_h2_${Date.now()}_${idx}`,
-              }));
-            }
+          const result = parsePpctLessonsFromExcel(buffer, subject, grade, period);
+          const firstHalfLessons = result.firstHalfLessons || [];
+          const secondHalfLessons = result.secondHalfLessons || [];
+          if (firstHalfLessons.length > 0 || secondHalfLessons.length > 0) {
             setScopeConfig({
               mode: "custom",
               subject,
@@ -757,6 +750,13 @@ export default function App() {
               quickNoteText: `Trích xuất tự động từ file PPCT: ${file.name}`,
               savedPpctName: file.name,
             });
+            const splitInfo =
+              result.splitLessonNames && result.splitLessonNames.length > 0
+                ? ` • Phát hiện bài chia 2 nửa kỳ: ${result.splitLessonNames.join(", ")}`
+                : "";
+            setScanPpctNotice(
+              `✓ Đã đọc nhanh ${result.totalLessons} mục bài (${result.totalPeriods} tiết) từ ${file.name}${splitInfo}. Có thể bấm "AI Quét chuẩn PPCT" để AI chuẩn hóa chi tiết hơn.`
+            );
             setIsConfigSaved(false);
           }
         }).catch(() => {});
@@ -779,8 +779,81 @@ export default function App() {
     }
   };
 
+  const handleAiScanPpct = async () => {
+    if (!referenceFiles || referenceFiles.length === 0) {
+      setError("Vui lòng tải lên ít nhất 1 tệp PPCT (.xlsx, .docx, .pdf, .txt) để AI phân tích quét chuẩn.");
+      return;
+    }
+    setIsScanningPpct(true);
+    setScanPpctNotice("");
+    setError("");
+    try {
+      const payload = {
+        subject,
+        grade,
+        period,
+        referenceFiles,
+        userApiKeys: extractValidUserKeys(userApiKeys),
+        userCode: currentUser?.id,
+      };
+      let data: any = null;
+      try {
+        const res = await fetch("/api/scan-ppct", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const text = await res.text();
+        let parsed: any = null;
+        try {
+          parsed = text ? JSON.parse(text) : null;
+        } catch {
+          parsed = null;
+        }
+        if (res.ok && parsed && (parsed.firstHalfLessons?.length > 0 || parsed.secondHalfLessons?.length > 0)) {
+          data = parsed;
+        } else {
+          data = await scanPpctClientFallback(payload);
+        }
+      } catch {
+        data = await scanPpctClientFallback(payload);
+      }
+
+      if (data && (data.firstHalfLessons?.length > 0 || data.secondHalfLessons?.length > 0)) {
+        const isCuoiKyPeriod = period && period.toLowerCase().includes("cuối");
+        const nextFirst = data.firstHalfLessons || [];
+        const nextSecond = isCuoiKyPeriod ? (data.secondHalfLessons || []) : [];
+        const firstKeys = new Set(nextFirst.map((l: any) => extractLessonKey(l.name)));
+        const splitLessons = nextSecond.filter((l: any) => firstKeys.has(extractLessonKey(l.name)));
+        setScopeConfig({
+          mode: "custom",
+          subject,
+          grade,
+          period,
+          firstHalfLessons: nextFirst,
+          secondHalfLessons: nextSecond,
+          quickNoteText: data.summary || `AI đã quét chuẩn PPCT từ ${referenceFiles.map((f) => f.name).join(", ")}`,
+          savedPpctName: `AI PPCT: ${referenceFiles[0]?.name || `${subject} ${grade}`}`,
+        });
+        setIsConfigSaved(false);
+        const splitText =
+          splitLessons.length > 0
+            ? ` • Bài chia 2 nửa kỳ: ${splitLessons.map((l: any) => l.name).join(", ")}`
+            : "";
+        setScanPpctNotice(`✨ ${data.summary || `AI đã quét chuẩn ${nextFirst.length + nextSecond.length} mục bài học`}${splitText}`);
+      } else {
+        setError("AI không tìm thấy danh sách bài học trong tệp PPCT đã tải lên. Vui lòng kiểm tra lại nội dung tệp.");
+      }
+    } catch (err: any) {
+      setError(formatVietnameseError(err));
+    } finally {
+      setIsScanningPpct(false);
+    }
+  };
+
   const handleRemoveFile = (index: number) => {
     setReferenceFiles(prev => prev.filter((_, i) => i !== index));
+    setScanPpctNotice("");
     setIsConfigSaved(false);
   };
 
@@ -1891,6 +1964,9 @@ export default function App() {
               setTeacherHeadSignature={setTeacherHeadSignature}
               creatorSignature={creatorSignature}
               setCreatorSignature={setCreatorSignature}
+              onAiScanPpct={handleAiScanPpct}
+              isScanningPpct={isScanningPpct}
+              scanPpctNotice={scanPpctNotice}
             />
           </div>
         ) : mainTab === "study-guide" ? (
@@ -2183,7 +2259,13 @@ export default function App() {
         grade={grade}
         period={period}
         scopeConfig={scopeConfig}
-        onSaveScope={(newConfig) => setScopeConfig(newConfig)}
+        onSaveScope={(newConfig) => {
+          setScopeConfig(newConfig);
+          setIsConfigSaved(false);
+        }}
+        referenceFiles={referenceFiles}
+        userApiKeys={extractValidUserKeys(userApiKeys)}
+        userCode={currentUser?.id}
       />
 
       {/* Login Modal for Protected Downloads */}

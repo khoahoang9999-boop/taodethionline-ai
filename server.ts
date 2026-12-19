@@ -1536,6 +1536,157 @@ app.post("/api/admin/accounts/renew", async (req, res) => {
     return parts;
   }
 
+  // AI Smart PPCT Scanner: extracts lessons, exact periods, and midterm split (including lessons spanning both halves)
+  app.post("/api/scan-ppct", async (req, res) => {
+    try {
+      const {
+        subject = "Toán học",
+        grade = "8",
+        period = "Cuối học kỳ I",
+        referenceFiles = [],
+        rawText = "",
+        userApiKeys,
+        userCode
+      } = req.body || {};
+
+      const perm = await checkAccountPermission(userCode);
+      if (!perm.allowed) {
+        return res.status(403).json({ error: perm.error });
+      }
+
+      const hasFiles = Array.isArray(referenceFiles) && referenceFiles.length > 0;
+      const cleanRawText = String(rawText || "").trim();
+      if (!hasFiles && !cleanRawText) {
+        return res.status(400).json({ error: "Vui lòng tải lên tệp PPCT (.xlsx, .docx, .pdf, .txt) hoặc nhập văn bản PPCT để AI quét." });
+      }
+
+      const isMath = subject.toLowerCase().trim().includes("toán");
+      const periodLower = String(period || "").toLowerCase();
+      const isCuoiKy = periodLower.includes("cuối");
+      const isHk2 = periodLower.includes("ii") || periodLower.includes("kỳ 2") || periodLower.includes("kì 2") || periodLower.includes("hk2");
+      const targetSemesterLabel = isHk2 ? "HỌC KỲ II" : "HỌC KỲ I";
+
+      const systemPrompt = `Bạn là AI Chuyên gia Phân tích Phân phối chương trình (PPCT) và Kế hoạch giáo dục nhà trường theo Chương trình GDPT 2018.
+Nhiệm vụ: Đọc kỹ toàn bộ tệp/văn bản PPCT được cung cấp và trích xuất CHÍNH XÁC danh sách bài học, chương/chủ đề và số tiết dạy thực tế cho:
+- Môn học: ${subject}
+- Lớp: ${grade}
+- Kỳ kiểm tra đang chọn: ${period} (${targetSemesterLabel} - ${isCuoiKy ? "CUỐI KỲ: chia 2 nửa đầu/sau" : "GIỮA KỲ: chỉ lấy nửa đầu kỳ"})
+
+QUY TẮC QUÉT CHUẨN BẮT BUỘC:
+1. LỌC ĐÚNG HỌC KỲ: Nếu tài liệu chứa cả Học kỳ I và Học kỳ II (cả năm), CHỈ trích xuất các bài thuộc ${targetSemesterLabel}.
+2. NHẬN DIỆN MỐC KIỂM TRA GIỮA KỲ CHÍNH XÁC:
+   - Tìm dòng "Kiểm tra giữa học kỳ", "KT giữa kỳ", "Đánh giá giữa kỳ" (hoặc mốc tuần 8-9 đối với HK I, tuần 26-27 đối với HK II).
+   - Các bài / tiết dạy TRƯỚC mốc Kiểm tra giữa kỳ thuộc "firstHalfLessons" (Nửa đầu kỳ).
+   - Các bài / tiết dạy SAU mốc Kiểm tra giữa kỳ đến trước Kiểm tra cuối kỳ thuộc "secondHalfLessons" (Nửa sau kỳ).
+3. QUY TẮC ĐẶC BIỆT CHO BÀI HỌC TRẢI QUA CẢ 2 NỬA KỲ (SPLIT LESSON - RẤT QUAN TRỌNG):
+   - Trong thực tế PPCT (đặc biệt môn Toán), một bài học có thể dạy một phần tiết trước Kiểm tra giữa kỳ và các tiết còn lại sau Kiểm tra giữa kỳ.
+   - Ví dụ: "Bài 12. Hình bình hành" có tổng 3 tiết, trong đó 1 tiết ở nửa đầu kỳ I (trước KT giữa kỳ I) và 2 tiết ở nửa sau kỳ I (sau KT giữa kỳ I).
+   - Khi gặp bài học chia 2 nửa như vậy:
+     * Nếu kỳ kiểm tra là GIỮA KỲ: chỉ đưa bài đó vào "firstHalfLessons" với đúng số tiết dạy trước mốc giữa kỳ (VD: periods = 1, splitNote = "Phần nửa đầu kỳ: 1 tiết"), và "secondHalfLessons" = [].
+     * Nếu kỳ kiểm tra là CUỐI KỲ: BẮT BUỘC tách thành 2 phần tử RIÊNG BIỆT (giữ nguyên tên bài chuẩn giống nhau, không ghi '(tiết 1)' vào tên chính):
+       - Trong "firstHalfLessons": { "lessonNumber": "Bài 12", "name": "Bài 12. Hình bình hành", "topicName": "Chương III. Tứ giác", "periods": 1, "splitNote": "Tiết 1 (nửa đầu kỳ)" }
+       - Trong "secondHalfLessons": { "lessonNumber": "Bài 12", "name": "Bài 12. Hình bình hành", "topicName": "Chương III. Tứ giác", "periods": 2, "splitNote": "Tiết 2-3 (nửa sau kỳ)" }
+4. GỘP TIẾT CÙNG NỬA KỲ: Nếu một bài học được ghi thành nhiều dòng (mỗi tiết 1 dòng) trong CÙNG một nửa kỳ, hãy gộp thành 1 bài duy nhất và CỘNG DỒN tổng số tiết trong nửa kỳ đó.
+5. LOẠI BỎ CÁC DÒNG KHÔNG PHẢI BÀI HỌC KIẾN THỨC: Bỏ qua các dòng "Kiểm tra giữa kỳ", "Kiểm tra cuối kỳ", "Ôn tập giữa kỳ", "Ôn tập cuối kỳ", "Trả bài kiểm tra", "Chữa bài kiểm tra", dòng tổng cộng/chữ ký.
+6. CHUẨN HÓA TÊN CHƯƠNG/CHỦ ĐỀ: Dùng tên ${isMath ? "Chương (VD: Chương I. Đa thức, Chương III. Tứ giác)" : "Chủ đề (VD: Chủ đề 1. Máy tính và cộng đồng)"} rõ ràng theo PPCT và SGK GDPT 2018.
+
+Hãy trả về DUY NHẤT JSON theo đúng cấu trúc:
+{
+  "summary": "Tóm tắt ngắn gọn kết quả quét PPCT (nêu rõ nếu có bài chia tiết 2 nửa kỳ)",
+  "detectedSubject": "${subject}",
+  "detectedGrade": "${grade}",
+  "firstHalfLessons": [
+    {
+      "lessonNumber": "Bài 1",
+      "name": "Bài 1. Tên bài học",
+      "topicName": "${isMath ? "Chương I. Tên chương" : "Chủ đề 1. Tên chủ đề"}",
+      "periods": 2,
+      "splitNote": ""
+    }
+  ],
+  "secondHalfLessons": [
+    {
+      "lessonNumber": "Bài 12",
+      "name": "Bài 12. Hình bình hành",
+      "topicName": "${isMath ? "Chương III. Tứ giác" : "Chủ đề 3. Tên chủ đề"}",
+      "periods": 2,
+      "splitNote": "Tiết 2-3 (nửa sau kỳ)"
+    }
+  ]
+}`;
+
+      const parts: any[] = [{ text: systemPrompt }];
+      const textbookPrompt = getOfficialTextbookReferencePrompt(subject, String(grade));
+      if (textbookPrompt) {
+        parts.push({ text: `\nTHAM CHIẾU TÊN BÀI & CHƯƠNG CHUẨN SGK (dùng để chuẩn hóa tên bài nếu PPCT viết tắt):\n${textbookPrompt}` });
+      }
+      if (cleanRawText) {
+        parts.push({ text: `\n=== NỘI DUNG VĂN BẢN PPCT DO GIÁO VIÊN NHẬP ===\n${cleanRawText}\n=== HẾT VĂN BẢN ===\n` });
+      }
+      if (hasFiles) {
+        const fileParts = await processReferenceFilesToGeminiParts(referenceFiles);
+        parts.push(...fileParts);
+      }
+
+      const response = await executeGeminiWithFailover({
+        userApiKeys,
+        userCode,
+        parts,
+        config: {
+          responseMimeType: "application/json",
+          temperature: 0.1,
+          maxOutputTokens: 8192,
+        },
+        validator: (parsed) =>
+          Boolean(
+            parsed &&
+              typeof parsed === "object" &&
+              ((Array.isArray(parsed.firstHalfLessons) && parsed.firstHalfLessons.length > 0) ||
+                (Array.isArray(parsed.secondHalfLessons) && parsed.secondHalfLessons.length > 0))
+          )
+      });
+
+      const parsed = extractAndParseJson(response.text);
+      const nowTs = Date.now();
+      const normalizeLessonList = (arr: any[], half: "firstHalf" | "secondHalf") => {
+        if (!Array.isArray(arr)) return [];
+        const suffix = half === "firstHalf" ? "first" : "second";
+        return arr
+          .filter((item) => item && String(item.name || "").trim().length > 0)
+          .map((item, idx) => {
+            const name = String(item.name || "").trim();
+            const numMatch = name.match(/bài\s*(\d+[a-z]?)/i);
+            return {
+              id: `ai_ppct_${suffix}_${nowTs}_${idx}`,
+              lessonNumber: String(item.lessonNumber || (numMatch ? `Bài ${numMatch[1]}` : `Bài ${idx + 1}`)).trim(),
+              name,
+              topicId: `ai_topic_${suffix}_${idx}`,
+              topicName: String(item.topicName || (isMath ? "Chương chung" : "Chủ đề chung")).trim(),
+              periods: Math.max(1, Math.min(20, Math.round(Number(item.periods) || 1))),
+              selected: true,
+              halfGroup: half,
+              splitNote: String(item.splitNote || "").trim() || undefined,
+            };
+          });
+      };
+
+      const firstHalfLessons = normalizeLessonList(parsed?.firstHalfLessons || [], "firstHalf");
+      const secondHalfLessons = isCuoiKy ? normalizeLessonList(parsed?.secondHalfLessons || [], "secondHalf") : [];
+
+      return res.json({
+        success: true,
+        summary: parsed?.summary || `Đã quét thành công ${firstHalfLessons.length + secondHalfLessons.length} mục bài học từ PPCT.`,
+        detectedSubject: parsed?.detectedSubject || subject,
+        detectedGrade: String(parsed?.detectedGrade || grade),
+        firstHalfLessons,
+        secondHalfLessons,
+      });
+    } catch (err: any) {
+      console.error("Error in /api/scan-ppct:", err);
+      return res.status(500).json({ error: formatVietnameseError(err) });
+    }
+  });
+
   // Helper to generate Matrix only
   async function generateMatrixHelper({
     subject = "Tin học",
@@ -1550,19 +1701,40 @@ app.post("/api/admin/accounts/renew", async (req, res) => {
     userCode
   }: any) {
     const isMath = subject.toLowerCase().trim().includes("toán");
+    const isCuoiKy = Boolean(period && period.toLowerCase().includes("cuối"));
     let customScopePrompt = "";
+    const splitLessonKeys = new Set<string>();
+
+    const extractLessonNum = (str: string): string | null => {
+      const m = String(str || "").toLowerCase().match(/bài\s*(\d+[a-z]?)\b/i);
+      return m ? m[1].toLowerCase() : null;
+    };
+    const normalizeLessonKey = (name: string, lessonNumber?: string): string => {
+      const num = extractLessonNum(lessonNumber || "") || extractLessonNum(name || "");
+      if (num) return `bai_${num}`;
+      return String(name || "").toLowerCase().replace(/\s*[\(\[].*?[\)\]]/g, "").trim();
+    };
+
     if (scopeConfig && (scopeConfig.mode === "custom" || (scopeConfig.firstHalfLessons && scopeConfig.firstHalfLessons.length > 0))) {
-      const isCuoiKy = period && period.includes("Cuối");
       let selectedFirst = (scopeConfig.firstHalfLessons || []).filter((l: any) => l.selected);
       let selectedSecond = (scopeConfig.secondHalfLessons || []).filter((l: any) => l.selected);
 
-      selectedFirst = selectedFirst.filter((l: any) => {
-        const t = (l.topicName || "").toLowerCase();
-        return isMath ? !t.includes("chủ đề") : !t.includes("chương");
-      });
-      selectedSecond = selectedSecond.filter((l: any) => {
-        const t = (l.topicName || "").toLowerCase();
-        return isMath ? !t.includes("chủ đề") : !t.includes("chương");
+      // Only filter cross-subject textbook leftovers when in default mode; NEVER strip teacher's custom/uploaded PPCT rows
+      if (scopeConfig.mode !== "custom") {
+        selectedFirst = selectedFirst.filter((l: any) => {
+          const t = (l.topicName || "").toLowerCase();
+          return isMath ? !t.includes("chủ đề") : !t.includes("chương");
+        });
+        selectedSecond = selectedSecond.filter((l: any) => {
+          const t = (l.topicName || "").toLowerCase();
+          return isMath ? !t.includes("chủ đề") : !t.includes("chương");
+        });
+      }
+
+      const firstKeys = new Set(selectedFirst.map((l: any) => normalizeLessonKey(l.name, l.lessonNumber)));
+      selectedSecond.forEach((l: any) => {
+        const k = normalizeLessonKey(l.name, l.lessonNumber);
+        if (firstKeys.has(k)) splitLessonKeys.add(k);
       });
 
       const quickNotes = scopeConfig.quickNoteText?.trim();
@@ -1572,17 +1744,23 @@ app.post("/api/admin/accounts/renew", async (req, res) => {
         if (!isCuoiKy) {
           customScopePrompt += `DANH SÁCH BÀI HỌC KIỂM TRA GIỮA KỲ (100% THỜI LƯỢNG):\n`;
           selectedFirst.forEach((l: any) => {
-            customScopePrompt += `- ${l.name} (${l.topicName}) — Số tiết dạy: ${l.periods || 2} tiết (halfGroup: "firstHalf")\n`;
+            const note = l.splitNote ? ` [${l.splitNote}]` : "";
+            customScopePrompt += `- ${l.name} (${l.topicName}) — Số tiết dạy: ${l.periods || 2} tiết${note} (halfGroup: "firstHalf")\n`;
           });
         } else {
-          customScopePrompt += `1. PHẦN NỬA ĐẦU HỌC KỲ (MỨC 30% THỜI LƯỢNG - BẮT BUỘC ĐÁNH DẤU halfGroup="firstHalf" TRONG MA TRẬN):\n`;
+          customScopePrompt += `1. PHẦN NỬA ĐẦU HỌC KỲ (MỨC 30% THỜI LƯỢNG - BẮT BUỘC ĐẶT LÊN TRƯỚC VÀ ĐÁNH DẤU halfGroup="firstHalf"):\n`;
           selectedFirst.forEach((l: any) => {
-            customScopePrompt += `- ${l.name} (${l.topicName}) — Số tiết dạy: ${l.periods || 2} tiết (halfGroup: "firstHalf")\n`;
+            const note = l.splitNote ? ` [${l.splitNote}]` : "";
+            customScopePrompt += `- ${l.name} (${l.topicName}) — Số tiết dạy: ${l.periods || 2} tiết${note} (halfGroup: "firstHalf")\n`;
           });
-          customScopePrompt += `2. PHẦN NỬA CUỐI HỌC KỲ (MỨC 70% THỜI LƯỢNG - BẮT BUỘC ĐÁNH DẤU halfGroup="secondHalf" TRONG MA TRẬN):\n`;
+          customScopePrompt += `2. PHẦN NỬA CUỐI HỌC KỲ (MỨC 70% THỜI LƯỢNG - BẮT BUỘC ĐẶT LIỀN SAU PHẦN NỬA ĐẦU VÀ ĐÁNH DẤU halfGroup="secondHalf"):\n`;
           selectedSecond.forEach((l: any) => {
-            customScopePrompt += `- ${l.name} (${l.topicName}) — Số tiết dạy: ${l.periods || 2} tiết (halfGroup: "secondHalf")\n`;
+            const note = l.splitNote ? ` [${l.splitNote}]` : "";
+            customScopePrompt += `- ${l.name} (${l.topicName}) — Số tiết dạy: ${l.periods || 2} tiết${note} (halfGroup: "secondHalf")\n`;
           });
+          if (splitLessonKeys.size > 0) {
+            customScopePrompt += `\n★ LƯU Ý BÀI HỌC CHIA TIẾT 2 NỬA KỲ: Có bài học xuất hiện ở CẢ Nửa đầu kỳ và Nửa sau kỳ (ví dụ chia 1 tiết nửa đầu + 2 tiết nửa sau). BẮT BUỘC xuất 2 DÒNG RIÊNG BIỆT trong mảng "matrix": 1 dòng nằm trong nhóm halfGroup="firstHalf" với đúng số tiết nửa đầu (có thể ghi chú "(phần nửa đầu)" nếu cần), và 1 dòng nằm trong nhóm halfGroup="secondHalf" với đúng số tiết nửa sau. TUYỆT ĐỐI KHÔNG gộp 2 dòng đó thành 1, và luôn sắp xếp TẤT CẢ các dòng halfGroup="firstHalf" liên tiếp nhau trước rồi mới đến TẤT CẢ các dòng halfGroup="secondHalf".\n`;
+          }
         }
         if (quickNotes) {
           customScopePrompt += `\nGHI CHÚ PHẠM VI CỦA GIÁO VIÊN: "${quickNotes}"\n`;
@@ -1615,11 +1793,12 @@ QUY TẮC CẦN TUÂN THỦ:
 1. Cột "topic": Tên chuẩn của ${isMath ? "Chương" : "Chủ đề"}.
 2. Cột "content": Tên đầy đủ từng Bài học (không gộp bài, viết rõ "Bài 1. Tên bài").
 3. Mọi bài học có trong ma trận BẮT BUỘC có ít nhất 1 câu hỏi ở các cột nhận thức.
+4. Với đề Cuối kỳ: xếp TOÀN BỘ các dòng halfGroup="firstHalf" (30%) đứng liên tiếp phía trên, sau đó mới đến TOÀN BỘ các dòng halfGroup="secondHalf" (70%) phía dưới.
 
 Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
 {
   "title": "ĐỀ KIỂM TRA ${period.toUpperCase()} - MÔN ${subject.toUpperCase()} ${grade}",
-  "time": "${isMath && period.includes("Cuối") ? "90 phút" : "45 phút"}",
+  "time": "${isMath && isCuoiKy ? "90 phút" : "45 phút"}",
   "subject": "${subject}",
   "grade": "${grade}",
   "period": "${period}",
@@ -1680,7 +1859,7 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
     const parsedData: any = Array.isArray(rawParsed)
       ? {
           title: `ĐỀ KIỂM TRA ${period.toUpperCase()} - MÔN ${subject.toUpperCase()} ${grade}`,
-          time: isMath && period.includes("Cuối") ? "90 phút" : "45 phút",
+          time: isMath && isCuoiKy ? "90 phút" : "45 phút",
           subject,
           grade,
           period,
@@ -1693,14 +1872,12 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
 
     if (parsedData.matrix && Array.isArray(parsedData.matrix)) {
       const isCuoiHk1 = period && (period.includes("Cuối kì I") || period.includes("Cuối HK I") || period.includes("Cuối kỳ I") || period.includes("Cuối HK1"));
-      const customLessonList: { nameLower: string; lessonNum: string | null; halfGroup: string; periods: number }[] = [];
-      const extractLessonNum = (str: string): string | null => {
-        const m = String(str || "").toLowerCase().match(/bài\s*(\d+)/i);
-        return m ? m[1] : null;
-      };
+      const customLessonList: { idx: number; nameLower: string; lessonNum: string | null; halfGroup: "firstHalf" | "secondHalf"; periods: number }[] = [];
+
       if (scopeConfig && scopeConfig.firstHalfLessons) {
         scopeConfig.firstHalfLessons.filter((l: any) => l.selected).forEach((l: any) => {
           customLessonList.push({
+            idx: customLessonList.length,
             nameLower: String(l.name || "").toLowerCase().trim(),
             lessonNum: extractLessonNum(l.lessonNumber || l.name || ""),
             halfGroup: "firstHalf",
@@ -1711,6 +1888,7 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
       if (scopeConfig && scopeConfig.secondHalfLessons) {
         scopeConfig.secondHalfLessons.filter((l: any) => l.selected).forEach((l: any) => {
           customLessonList.push({
+            idx: customLessonList.length,
             nameLower: String(l.name || "").toLowerCase().trim(),
             lessonNum: extractLessonNum(l.lessonNumber || l.name || ""),
             halfGroup: "secondHalf",
@@ -1719,6 +1897,9 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
         });
       }
 
+      // Track matched config entries so a lesson split across BOTH halves matches firstHalf first and secondHalf second!
+      const usedCustomIndices = new Set<number>();
+
       parsedData.matrix = parsedData.matrix.map((row: any) => {
         let halfGroup = row.halfGroup;
         let periods = row.periods;
@@ -1726,13 +1907,35 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
         const topicStr = String(row.topic || "").toLowerCase().trim();
         const rowLessonNum = extractLessonNum(contentStr);
 
-        // Match by exact lesson number first (so "bài 1" NEVER matches "bài 10..19") or full lesson name
-        const matchedCustom = customLessonList.find((item) => {
+        const isSameLesson = (item: typeof customLessonList[number]) => {
           if (rowLessonNum && item.lessonNum && rowLessonNum === item.lessonNum) return true;
           if (item.nameLower && item.nameLower.length > 6 && (contentStr.includes(item.nameLower) || item.nameLower.includes(contentStr))) return true;
           return false;
-        });
+        };
+
+        const matchingCandidates = customLessonList.filter(isSameLesson);
+        let matchedCustom: typeof customLessonList[number] | undefined;
+
+        if (matchingCandidates.length === 1) {
+          matchedCustom = matchingCandidates[0];
+        } else if (matchingCandidates.length > 1) {
+          // Split lesson (exists in both firstHalf and secondHalf)!
+          // 1. Prefer unused entry matching row.halfGroup explicitly
+          if (row.halfGroup === "firstHalf" || row.halfGroup === "secondHalf") {
+            matchedCustom =
+              matchingCandidates.find((c) => c.halfGroup === row.halfGroup && !usedCustomIndices.has(c.idx)) ||
+              matchingCandidates.find((c) => c.halfGroup === row.halfGroup);
+          }
+          // 2. Fallback: take next unused entry in order (firstHalf first, then secondHalf)
+          if (!matchedCustom) {
+            matchedCustom =
+              matchingCandidates.find((c) => !usedCustomIndices.has(c.idx)) ||
+              matchingCandidates[0];
+          }
+        }
+
         if (matchedCustom) {
+          usedCustomIndices.add(matchedCustom.idx);
           halfGroup = matchedCustom.halfGroup;
           if (matchedCustom.periods) periods = matchedCustom.periods;
         }
@@ -1768,18 +1971,19 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
         };
       });
 
-      // Guarantee contiguous halfGroup (once secondHalf starts, subsequent rows stay secondHalf)
-      if (isCuoiHk1 && parsedData.matrix.length > 1) {
-        const firstSecondIdx = parsedData.matrix.findIndex((r: any) => r.halfGroup === "secondHalf");
-        if (firstSecondIdx > 0) {
-          parsedData.matrix = parsedData.matrix.map((r: any, idx: number) => ({
-            ...r,
-            halfGroup: idx < firstSecondIdx ? "firstHalf" : "secondHalf"
-          }));
+      // Guarantee contiguous halfGroup for ANY final exam (HK I and HK II):
+      // stably group all firstHalf rows first, followed by all secondHalf rows!
+      if (isCuoiKy && parsedData.matrix.length > 1) {
+        const hasFirst = parsedData.matrix.some((r: any) => r.halfGroup === "firstHalf");
+        const hasSecond = parsedData.matrix.some((r: any) => r.halfGroup === "secondHalf");
+        if (hasFirst && hasSecond) {
+          const firstRows = parsedData.matrix.filter((r: any) => r.halfGroup !== "secondHalf").map((r: any) => ({ ...r, halfGroup: "firstHalf" }));
+          const secondRows = parsedData.matrix.filter((r: any) => r.halfGroup === "secondHalf").map((r: any) => ({ ...r, halfGroup: "secondHalf" }));
+          parsedData.matrix = [...firstRows, ...secondRows];
         }
       }
 
-      parsedData.matrix = normalizeMatrixPercentagesBackend(parsedData.matrix, isCuoiHk1);
+      parsedData.matrix = normalizeMatrixPercentagesBackend(parsedData.matrix, isCuoiKy);
       normalizeMatrixAndSpecCounts(parsedData.matrix, [], subject, String(grade), period);
     }
 

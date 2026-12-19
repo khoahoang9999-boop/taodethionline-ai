@@ -64,33 +64,123 @@ export interface ParsedPpctResult {
   totalPeriods: number;
   detectedSubject?: string;
   detectedGrade?: string;
+  detectedMidtermBoundary?: boolean;
+  splitLessonNames?: string[];
+}
+
+/**
+ * Normalize a lesson title for grouping repeated rows of the SAME lesson within the SAME half
+ * (e.g. "Bài 12. Hình bình hành (tiết 1)" and "Bài 12. Hình bình hành (tiết 2)" -> "Bài 12. Hình bình hành").
+ */
+export function normalizeLessonBaseName(rawName: string): string {
+  return String(rawName || "")
+    .replace(/\s*[\(\[]\s*(?:tiết|t\.?|tt|phần)\s*[0-9,\s\-–&+]+[\)\]]/gi, "")
+    .replace(/\s*[-–:]\s*(?:tiết|t\.?|phần)\s*[0-9,\s\-–&+]+$/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function extractLessonKey(rawName: string): string {
+  const clean = normalizeLessonBaseName(rawName).toLowerCase();
+  const numMatch = clean.match(/\bbài\s*(\d+[a-z]?)\b/i);
+  if (numMatch) {
+    return `bai_${numMatch[1].toLowerCase()}`;
+  }
+  return clean.replace(/[^a-z0-9àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]+/gi, "_");
+}
+
+function isMidtermMarkerRow(lowerRow: string): boolean {
+  return (
+    /(?:kiểm\s*tra|kt|đánh\s*giá|thi)\s*(?:định\s*k[ìỳ]\s*)?giữa\s*(?:học\s*)?k[ìỳ]/.test(lowerRow) ||
+    /(?:kiểm\s*tra|kt|đánh\s*giá)\s*gk/.test(lowerRow) ||
+    lowerRow.includes("nửa sau học kỳ") ||
+    lowerRow.includes("nửa sau học kì") ||
+    lowerRow.includes("nửa cuối học kỳ") ||
+    lowerRow.includes("sau giữa kỳ") ||
+    lowerRow.includes("sau giữa kì")
+  );
+}
+
+function isNonLessonRow(lowerName: string): boolean {
+  return (
+    lowerName.includes("cộng") ||
+    lowerName.includes("tổng số") ||
+    lowerName.includes("người duyệt") ||
+    lowerName.includes("tổ trưởng") ||
+    lowerName.includes("hiệu trưởng") ||
+    lowerName.includes("giáo viên lập") ||
+    lowerName.startsWith("ngày ") ||
+    lowerName.startsWith("tháng ") ||
+    /(?:kiểm\s*tra|kt|đánh\s*giá|thi)\s*(?:định\s*k[ìỳ]\s*)?(?:giữa|cuối)\s*(?:học\s*)?k[ìỳ]/.test(lowerName) ||
+    /(?:kiểm\s*tra|kt)\s*(?:gk|ck)\b/.test(lowerName) ||
+    /^ôn\s*tập\s*(?:giữa|cuối)\s*(?:học\s*)?k[ìỳ]/.test(lowerName) ||
+    /^trả\s*bài\s*kiểm\s*tra/.test(lowerName) ||
+    /^chữa\s*bài\s*kiểm\s*tra/.test(lowerName)
+  );
 }
 
 /**
  * Smart parser for school PPCT (Phân phối chương trình) Excel files (.xlsx, .xls).
- * Automatically detects column headers, chapters/topics, lesson names, periods, and semester divisions.
+ * Automatically detects column headers, chapters/topics, semester (HK I vs HK II),
+ * midterm exam boundaries ("Kiểm tra giữa học kỳ"), and supports lessons split across
+ * first half and second half (e.g., Bài 12: 1 tiết nửa đầu + 2 tiết nửa sau).
  */
 export function parsePpctLessonsFromExcel(
   data: ArrayBuffer | Uint8Array | Buffer | string,
   defaultSubject = "Tin học",
-  defaultGrade = "8"
+  defaultGrade = "8",
+  targetPeriod = "Cuối học kỳ I"
 ): ParsedPpctResult {
   const isBase64 = typeof data === "string";
   const workbook = isBase64
     ? XLSX.read(data, { type: "base64" })
     : XLSX.read(data, { type: "array" });
 
+  const targetPeriodLower = String(targetPeriod || "").toLowerCase();
+  const wantHk2 =
+    targetPeriodLower.includes("ii") ||
+    targetPeriodLower.includes("kỳ 2") ||
+    targetPeriodLower.includes("kì 2") ||
+    targetPeriodLower.includes("hk2") ||
+    targetPeriodLower.includes("hk 2");
+  const isCuoiKy = targetPeriodLower.includes("cuối");
+
   const firstHalfLessons: CustomLessonConfig[] = [];
   const secondHalfLessons: CustomLessonConfig[] = [];
-
-  let currentGroup: "firstHalf" | "secondHalf" = "firstHalf";
-  let currentTopic = "Chủ đề 1";
-  let lessonCounter = 1;
+  const firstHalfIndexMap = new Map<string, number>();
+  const secondHalfIndexMap = new Map<string, number>();
 
   let detectedSubject = defaultSubject;
   let detectedGrade = defaultGrade;
+  let detectedMidtermBoundary = false;
 
   const sheetNames = workbook.SheetNames || [];
+  let lessonCounter = 1;
+  const nowTs = Date.now();
+
+  // Check if workbook explicitly labels both HK I and HK II so we can filter to the active semester
+  let hasBothSemesters = false;
+  let sawHk1Marker = false;
+  let sawHk2Marker = false;
+  sheetNames.forEach((sheetName) => {
+    const sLower = sheetName.toLowerCase();
+    if (/hk\s*1|học\s*k[ìỳ]\s*(?:i\b|1\b)/.test(sLower)) sawHk1Marker = true;
+    if (/hk\s*2|học\s*k[ìỳ]\s*(?:ii\b|2\b)/.test(sLower)) sawHk2Marker = true;
+    const sheet = workbook.Sheets[sheetName];
+    if (!sheet) return;
+    const rows = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, defval: "", blankrows: false });
+    rows.forEach((row) => {
+      if (!Array.isArray(row)) return;
+      const txt = row.map((c) => String(c).toLowerCase().trim()).join(" ");
+      if (/(?:^|\s)học\s*k[ìỳ]\s*(?:i\b|1\b)(?!\s*i)/.test(txt) && !txt.includes("giữa") && !txt.includes("cuối")) {
+        sawHk1Marker = true;
+      }
+      if (/(?:^|\s)học\s*k[ìỳ]\s*(?:ii\b|2\b)/.test(txt) && !txt.includes("giữa") && !txt.includes("cuối")) {
+        sawHk2Marker = true;
+      }
+    });
+  });
+  hasBothSemesters = sawHk1Marker && sawHk2Marker;
 
   sheetNames.forEach((sheetName) => {
     const sheet = workbook.Sheets[sheetName];
@@ -104,19 +194,24 @@ export function parsePpctLessonsFromExcel(
 
     if (!rawRows || rawRows.length === 0) return;
 
+    const sheetLower = sheetName.toLowerCase();
+    let currentSemester: "hk1" | "hk2" = /hk\s*2|học\s*k[ìỳ]\s*(?:ii\b|2\b)/.test(sheetLower) ? "hk2" : "hk1";
+    let currentGroup: "firstHalf" | "secondHalf" = "firstHalf";
+    let currentTopic = detectedSubject.toLowerCase().includes("toán") ? "Chương I" : "Chủ đề 1";
+
     // Detect headers and column mapping
     let headerRowIdx = -1;
     let colNameIdx = -1;
     let colPeriodsIdx = -1;
+    let colSeqPeriodIdx = -1;
     let colTopicIdx = -1;
-    let colLessonNumIdx = -1;
+    let colWeekIdx = -1;
 
     for (let r = 0; r < Math.min(20, rawRows.length); r++) {
       const row = rawRows[r];
       if (!Array.isArray(row)) continue;
       const rowText = row.map((c) => String(c).toLowerCase()).join(" ");
 
-      // Check subject & grade in headers
       if (rowText.includes("tin học") || rowText.includes("tin hoc")) detectedSubject = "Tin học";
       else if (rowText.includes("toán") || rowText.includes("toan")) detectedSubject = "Toán học";
       else if (rowText.includes("khoa học tự nhiên") || rowText.includes("khtn")) detectedSubject = "Khoa học tự nhiên";
@@ -125,15 +220,14 @@ export function parsePpctLessonsFromExcel(
       else if (rowText.includes("ngữ văn")) detectedSubject = "Ngữ văn";
       else if (rowText.includes("tiếng anh")) detectedSubject = "Tiếng Anh";
 
-      const gradeMatch = rowText.match(/lớp\s*([6-9])/i) || rowText.match(/khối\s*([6-9])/i) || rowText.match(/\b([6-9])\b/);
+      const gradeMatch = rowText.match(/lớp\s*([6-9])/i) || rowText.match(/khối\s*([6-9])/i);
       if (gradeMatch && ["6", "7", "8", "9"].includes(gradeMatch[1])) {
         detectedGrade = gradeMatch[1];
       }
 
-      // Check if this row is the column headers row
       const isHeaderRow =
         (rowText.includes("tên bài") || rowText.includes("bài học") || rowText.includes("nội dung dạy")) ||
-        (rowText.includes("tiết") && (rowText.includes("bài") || rowText.includes("chủ đề")));
+        (rowText.includes("tiết") && (rowText.includes("bài") || rowText.includes("chủ đề") || rowText.includes("chương")));
 
       if (isHeaderRow) {
         headerRowIdx = r;
@@ -150,10 +244,17 @@ export function parsePpctLessonsFromExcel(
           } else if (
             str.includes("số tiết") ||
             str.includes("thời lượng") ||
-            str === "tiết" ||
             str.includes("số lượng tiết")
           ) {
             if (colPeriodsIdx === -1) colPeriodsIdx = cIdx;
+          } else if (
+            str === "tiết" ||
+            str === "tiết ppct" ||
+            str === "tiết thứ" ||
+            str === "stt tiết" ||
+            str.startsWith("tiết (")
+          ) {
+            if (colSeqPeriodIdx === -1) colSeqPeriodIdx = cIdx;
           } else if (
             str.includes("chủ đề") ||
             str.includes("chương") ||
@@ -161,20 +262,14 @@ export function parsePpctLessonsFromExcel(
             str.includes("phần")
           ) {
             if (colTopicIdx === -1) colTopicIdx = cIdx;
-          } else if (
-            str.includes("tiết ppct") ||
-            str.includes("thứ tự") ||
-            str === "stt" ||
-            str === "tt"
-          ) {
-            if (colLessonNumIdx === -1) colLessonNumIdx = cIdx;
+          } else if (str.includes("tuần")) {
+            if (colWeekIdx === -1) colWeekIdx = cIdx;
           }
         });
         break;
       }
     }
 
-    // Default column fallback if not detected
     if (colNameIdx === -1) {
       colNameIdx = 1;
     }
@@ -194,78 +289,98 @@ export function parsePpctLessonsFromExcel(
 
       const lowerRow = fullRowText.toLowerCase();
 
-      // Detect Semester switch
-      if (
-        lowerRow.includes("học kỳ ii") ||
-        lowerRow.includes("học kỳ 2") ||
-        lowerRow.includes("học kì ii") ||
-        lowerRow.includes("học kì 2") ||
-        lowerRow.includes("nửa sau học kỳ") ||
-        lowerRow.includes("sau giữa kỳ")
-      ) {
-        currentGroup = "secondHalf";
+      // Detect Semester switch (HK I vs HK II)
+      const isHk2Header =
+        /(?:^|\s)học\s*k[ìỳ]\s*(?:ii\b|2\b)/.test(lowerRow) &&
+        !lowerRow.includes("giữa") &&
+        !lowerRow.includes("cuối") &&
+        fullRowText.length < 60;
+      const isHk1Header =
+        /(?:^|\s)học\s*k[ìỳ]\s*(?:i\b|1\b)(?!\s*i)/.test(lowerRow) &&
+        !lowerRow.includes("giữa") &&
+        !lowerRow.includes("cuối") &&
+        fullRowText.length < 60;
+
+      if (isHk2Header) {
+        currentSemester = "hk2";
+        currentGroup = "firstHalf";
         continue;
-      } else if (
-        lowerRow.includes("học kỳ i") ||
-        lowerRow.includes("học kỳ 1") ||
-        lowerRow.includes("học kì i") ||
-        lowerRow.includes("học kì 1") ||
-        lowerRow.includes("nửa đầu học kỳ")
-      ) {
+      } else if (isHk1Header) {
+        currentSemester = "hk1";
+        currentGroup = "firstHalf";
+        continue;
+      }
+
+      // Skip rows from the other semester if both semesters are present in this Excel file
+      if (hasBothSemesters) {
+        const expectedSem = wantHk2 ? "hk2" : "hk1";
+        if (currentSemester !== expectedSem) continue;
+      }
+
+      // Detect Midterm exam boundary inside the active semester!
+      if (isMidtermMarkerRow(lowerRow)) {
+        currentGroup = "secondHalf";
+        detectedMidtermBoundary = true;
+        continue;
+      }
+
+      if (lowerRow.includes("nửa đầu học kỳ") || lowerRow.includes("nửa đầu học kì")) {
         currentGroup = "firstHalf";
         continue;
       }
 
       // Detect Chapter / Topic headers
       if (
-        lowerRow.startsWith("chủ đề") ||
-        lowerRow.startsWith("chương") ||
-        lowerRow.startsWith("mạch") ||
-        lowerRow.startsWith("phần ") ||
-        /^chủ đề\s+[a-z0-9]/i.test(fullRowText) ||
-        /^chương\s+[ivx0-9]/i.test(fullRowText)
+        (lowerRow.startsWith("chủ đề") ||
+          lowerRow.startsWith("chương") ||
+          lowerRow.startsWith("mạch") ||
+          lowerRow.startsWith("phần ") ||
+          /^chủ đề\s+[a-z0-9]/i.test(fullRowText) ||
+          /^chương\s+[ivx0-9]/i.test(fullRowText)) &&
+        !lowerRow.includes("bài ")
       ) {
         currentTopic = fullRowText;
         continue;
       }
 
-      // Extract Lesson Name
-      let lessonName = String(row[colNameIdx] || "").trim();
+      // Topic column if present on data row
+      if (colTopicIdx !== -1 && row[colTopicIdx]) {
+        const tStr = String(row[colTopicIdx]).trim();
+        if (tStr.length > 3) currentTopic = tStr;
+      }
 
-      // If lesson name cell is empty or too short, look in neighboring cells
-      if (!lessonName || lessonName.length < 3) {
+      // Extract Lesson Name
+      let rawLessonName = String(row[colNameIdx] || "").trim();
+      if (!rawLessonName || rawLessonName.length < 3) {
         const found = row.find(
-          (c) =>
+          (c, idx) =>
+            idx !== colTopicIdx &&
             typeof c === "string" &&
             c.trim().length > 4 &&
             !/^\d+$/.test(c.trim()) &&
             !/^\d+[\s\-\–]\d+$/.test(c.trim())
         );
-        if (found) lessonName = String(found).trim();
+        if (found) rawLessonName = String(found).trim();
       }
 
-      if (!lessonName || lessonName.length < 3) continue;
+      if (!rawLessonName || rawLessonName.length < 3) continue;
 
-      // Ignore metadata and footer rows
-      const lowerName = lessonName.toLowerCase();
-      if (
-        lowerName.includes("cộng") ||
-        lowerName.includes("tổng số") ||
-        lowerName.includes("người duyệt") ||
-        lowerName.includes("tổ trưởng") ||
-        lowerName.includes("hiệu trưởng") ||
-        lowerName.includes("giáo viên lập") ||
-        lowerName.startsWith("ngày ") ||
-        lowerName.startsWith("tháng ")
-      ) {
+      const lowerName = rawLessonName.toLowerCase();
+      if (isNonLessonRow(lowerName)) {
+        // Also double check if this row itself was a midterm exam row
+        if (isMidtermMarkerRow(lowerName)) {
+          currentGroup = "secondHalf";
+          detectedMidtermBoundary = true;
+        }
         continue;
       }
 
-      // Extract number of periods
+      // Extract number of periods for this row
+      // Prefer explicit "Số tiết" / "Thời lượng" column; if only sequential "Tiết" PPCT exists,
+      // interpret ranges (e.g. 25-27 => 3), comma lists (e.g. 25, 26 => 2), or single index (e.g. 29 => 1 tiết).
       let periods = 1;
-      if (colPeriodsIdx !== -1 && row[colPeriodsIdx]) {
+      if (colPeriodsIdx !== -1 && row[colPeriodsIdx] !== "" && row[colPeriodsIdx] != null) {
         const pStr = String(row[colPeriodsIdx]).trim();
-        // Check for range like "3-4", "3 - 4", "1-2"
         const rangeMatch = pStr.match(/(\d+)\s*[-–]\s*(\d+)/);
         if (rangeMatch) {
           periods = Math.max(1, parseInt(rangeMatch[2], 10) - parseInt(rangeMatch[1], 10) + 1);
@@ -273,57 +388,109 @@ export function parsePpctLessonsFromExcel(
           const pMatch = pStr.match(/\d+/);
           if (pMatch) periods = parseInt(pMatch[0], 10) || 1;
         }
+      } else if (colSeqPeriodIdx !== -1 && row[colSeqPeriodIdx] !== "" && row[colSeqPeriodIdx] != null) {
+        const seqStr = String(row[colSeqPeriodIdx]).trim();
+        const rangeMatch = seqStr.match(/(\d+)\s*[-–]\s*(\d+)/);
+        if (rangeMatch) {
+          periods = Math.max(1, parseInt(rangeMatch[2], 10) - parseInt(rangeMatch[1], 10) + 1);
+        } else if (seqStr.includes(",") || seqStr.includes(";")) {
+          const nums = seqStr.match(/\d+/g);
+          periods = nums && nums.length > 0 ? nums.length : 1;
+        } else {
+          // Single sequential PPCT index like "29" means 1 period taught on this row
+          periods = 1;
+        }
       }
 
-      // Topic column if present
-      if (colTopicIdx !== -1 && row[colTopicIdx]) {
-        const tStr = String(row[colTopicIdx]).trim();
-        if (tStr.length > 3) currentTopic = tStr;
+      // Also check Week column to auto-infer midterm boundary if no explicit "Kiểm tra giữa kỳ" row exists
+      if (!detectedMidtermBoundary && colWeekIdx !== -1 && row[colWeekIdx] !== "" && row[colWeekIdx] != null) {
+        const wMatch = String(row[colWeekIdx]).match(/\d+/);
+        if (wMatch) {
+          const weekNum = parseInt(wMatch[0], 10);
+          if (!wantHk2 && weekNum >= 10 && weekNum <= 18) {
+            currentGroup = "secondHalf";
+          } else if (wantHk2 && weekNum >= 28 && weekNum <= 35) {
+            currentGroup = "secondHalf";
+          }
+        }
       }
 
-      const lessonConfig: CustomLessonConfig = {
-        id: `ppct_excel_${lessonCounter}_${Date.now()}`,
-        lessonNumber: String(lessonCounter),
-        name: lessonName,
-        topicId: `topic_${lessonCounter}`,
-        topicName: currentTopic || "Chủ đề chung",
-        periods: Math.min(15, Math.max(1, periods)),
-        selected: true,
-        halfGroup: currentGroup,
-      };
+      const cleanLessonName = normalizeLessonBaseName(rawLessonName);
+      const lessonKey = extractLessonKey(cleanLessonName);
+      const lessonNumMatch = cleanLessonName.match(/bài\s*(\d+[a-z]?)/i);
+      const lessonNumber = lessonNumMatch ? `Bài ${lessonNumMatch[1]}` : `Bài ${lessonCounter}`;
+      const safePeriods = Math.min(20, Math.max(1, periods));
 
-      if (currentGroup === "firstHalf") {
-        firstHalfLessons.push(lessonConfig);
+      const targetList = currentGroup === "firstHalf" ? firstHalfLessons : secondHalfLessons;
+      const targetIndexMap = currentGroup === "firstHalf" ? firstHalfIndexMap : secondHalfIndexMap;
+
+      // Aggregate repeated rows of the SAME lesson within the SAME half (e.g. tiết 2 + tiết 3 => 2 tiết),
+      // while KEEPING separate entries if the lesson spans across firstHalf and secondHalf!
+      if (targetIndexMap.has(lessonKey)) {
+        const existingIdx = targetIndexMap.get(lessonKey)!;
+        targetList[existingIdx] = {
+          ...targetList[existingIdx],
+          periods: Math.min(20, (targetList[existingIdx].periods || 1) + safePeriods),
+        };
       } else {
-        secondHalfLessons.push(lessonConfig);
+        const suffix = currentGroup === "firstHalf" ? "first" : "second";
+        const lessonConfig: CustomLessonConfig = {
+          id: `ppct_excel_${lessonKey}_${suffix}_${nowTs}_${lessonCounter}`,
+          lessonNumber,
+          name: cleanLessonName,
+          topicId: `topic_${lessonCounter}`,
+          topicName: currentTopic || (detectedSubject.toLowerCase().includes("toán") ? "Chương chung" : "Chủ đề chung"),
+          periods: safePeriods,
+          selected: true,
+          halfGroup: currentGroup,
+        };
+        targetIndexMap.set(lessonKey, targetList.length);
+        targetList.push(lessonConfig);
+        lessonCounter++;
       }
-      lessonCounter++;
     }
   });
 
-  // If all lessons landed in firstHalf (no explicit semester switch found) and there are many lessons,
-  // split roughly 50-50 for Semester 1 (Giữa kỳ 1 vs Sau giữa kỳ 1 / Cuối kỳ 1)
-  if (secondHalfLessons.length === 0 && firstHalfLessons.length > 6) {
+  // Fallback split ONLY if Cuối kỳ was requested, no midterm boundary existed, and all lessons fell into firstHalf
+  if (isCuoiKy && secondHalfLessons.length === 0 && firstHalfLessons.length > 6) {
     const halfIndex = Math.ceil(firstHalfLessons.length * 0.45);
     const moved = firstHalfLessons.splice(halfIndex);
-    moved.forEach((l) => {
-      l.halfGroup = "secondHalf";
-      secondHalfLessons.push(l);
+    moved.forEach((l, idx) => {
+      secondHalfLessons.push({
+        ...l,
+        id: l.id.replace("_first_", "_second_") + `_s${idx}`,
+        halfGroup: "secondHalf",
+      });
     });
   }
 
-  const totalLessons = firstHalfLessons.length + secondHalfLessons.length;
+  // If Giữa kỳ was requested, only keep firstHalfLessons (with exact periods taught before midterm)
+  const finalFirst = firstHalfLessons;
+  const finalSecond = isCuoiKy ? secondHalfLessons : [];
+
+  // Detect lessons split across both halves (e.g. Bài 12. Hình bình hành: 1t nửa đầu + 2t nửa sau)
+  const firstKeys = new Set(finalFirst.map((l) => extractLessonKey(l.name)));
+  const splitLessonNames: string[] = [];
+  finalSecond.forEach((l) => {
+    if (firstKeys.has(extractLessonKey(l.name))) {
+      splitLessonNames.push(l.name);
+    }
+  });
+
+  const totalLessons = finalFirst.length + finalSecond.length;
   const totalPeriods =
-    firstHalfLessons.reduce((sum, l) => sum + (l.periods || 1), 0) +
-    secondHalfLessons.reduce((sum, l) => sum + (l.periods || 1), 0);
+    finalFirst.reduce((sum, l) => sum + (l.periods || 1), 0) +
+    finalSecond.reduce((sum, l) => sum + (l.periods || 1), 0);
 
   return {
-    firstHalfLessons,
-    secondHalfLessons,
+    firstHalfLessons: finalFirst,
+    secondHalfLessons: finalSecond,
     sheetNames,
     totalLessons,
     totalPeriods,
     detectedSubject,
     detectedGrade,
+    detectedMidtermBoundary,
+    splitLessonNames,
   };
 }

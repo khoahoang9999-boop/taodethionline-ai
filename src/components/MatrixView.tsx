@@ -185,10 +185,17 @@ export default function MatrixView({
   
   const periodUpper = (period || "GIỮA HỌC KỲ I").toUpperCase();
 
-  // Helper to compute consecutive rowSpan for topics
+  // Helper to compute consecutive rowSpan for topics (splitting cleanly at the 30%/70% final-exam boundary)
   const getTopicSpan = (idx: number) => {
+    const startInFirst = isFinalExam && firstHalfIndices.includes(idx);
+    const startInSecond = isFinalExam && secondHalfIndices.includes(idx);
     let span = 1;
     for (let i = idx + 1; i < matrix.length; i++) {
+      if (isFinalExam) {
+        if (startInFirst !== firstHalfIndices.includes(i) || startInSecond !== secondHalfIndices.includes(i)) {
+          break;
+        }
+      }
       if (matrix[i].topic === matrix[idx].topic) {
         span++;
       } else {
@@ -382,14 +389,18 @@ export default function MatrixView({
 
           <tbody>
             {matrix.map((row, idx) => {
-              const isTopicStart = idx === 0 || matrix[idx - 1].topic !== row.topic;
-              const topicSpan = isTopicStart ? getTopicSpan(idx) : 1;
-
               // 30% First Half vs 70% Second Half cell merge logic for Final Exams
               const isFirstHalfStart = isFinalExam && firstHalfIndices.length > 0 && idx === firstHalfIndices[0];
               const isSecondHalfStart = isFinalExam && secondHalfIndices.length > 0 && idx === secondHalfIndices[0];
               const inFirstHalf = isFinalExam && firstHalfIndices.includes(idx);
               const inSecondHalf = isFinalExam && secondHalfIndices.includes(idx);
+
+              const isTopicStart =
+                idx === 0 ||
+                matrix[idx - 1].topic !== row.topic ||
+                isFirstHalfStart ||
+                isSecondHalfStart;
+              const topicSpan = isTopicStart ? getTopicSpan(idx) : 1;
 
               // Distinct divider border between first half (30%) and second half (70%)
               const isBoundaryRow = isFinalExam && firstHalfIndices.length > 0 && idx === firstHalfIndices[firstHalfIndices.length - 1];

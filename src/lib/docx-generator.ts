@@ -641,11 +641,12 @@ function createAnswerCell(answerText: string, colSpan = 1, rowSpan = 1): TableCe
   if (lines.length === 0) {
     children.push(new Paragraph({ text: "", spacing: { before: 40, after: 40 } }));
   } else {
-    lines.forEach((line, idx) => {
+    lines.forEach((rawLine, idx) => {
+      const line = rawLine.replace(/\*\*/g, "").trim();
       const matchLetter = line.match(/^([a-eA-E][\.\)])\s*(.*)$/);
       const matchDash = line.match(/^([\-•])\s*(.*)$/);
       const matchPlus = line.match(/^([\+\*])\s*(.*)$/);
-      const matchNum = line.match(/^([1-9][\.\)])\s*(.*)$/);
+      const matchNum = line.match(/^([1-9][0-9]?[\.\)])\s*(.*)$/);
 
       if (matchLetter) {
         const subText = matchLetter[2];
@@ -918,8 +919,15 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
       : (Number(mcqVdPoints) + Number(tfVdPoints) + Number(tlVdPoints)).toFixed(0);
 
     const getTopicSpan = (idx: number) => {
+      const startInFirst = isFinalExam && firstHalfIndices.includes(idx);
+      const startInSecond = isFinalExam && secondHalfIndices.includes(idx);
       let span = 1;
       for (let i = idx + 1; i < data.matrix.length; i++) {
+        if (isFinalExam) {
+          if (startInFirst !== firstHalfIndices.includes(i) || startInSecond !== secondHalfIndices.includes(i)) {
+            break;
+          }
+        }
         if (data.matrix[i].topic === data.matrix[idx].topic) {
           span++;
         } else {
@@ -990,13 +998,17 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
         ];
 
     data.matrix.forEach((m, idx) => {
-      const isTopicStart = idx === 0 || data.matrix[idx - 1].topic !== m.topic;
-      const topicSpan = isTopicStart ? getTopicSpan(idx) : 1;
-
       const isFirstHalfStart = isFinalExam && firstHalfIndices.length > 0 && idx === firstHalfIndices[0];
       const isSecondHalfStart = isFinalExam && secondHalfIndices.length > 0 && idx === secondHalfIndices[0];
       const inFirstHalf = isFinalExam && firstHalfIndices.includes(idx);
       const inSecondHalf = isFinalExam && secondHalfIndices.includes(idx);
+
+      const isTopicStart =
+        idx === 0 ||
+        data.matrix[idx - 1].topic !== m.topic ||
+        isFirstHalfStart ||
+        isSecondHalfStart;
+      const topicSpan = isTopicStart ? getTopicSpan(idx) : 1;
 
       const rowCells: TableCell[] = [];
 

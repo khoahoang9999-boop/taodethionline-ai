@@ -19,9 +19,13 @@ import {
   Clock,
   HelpCircle,
   PenTool,
-  Image as ImageIcon
+  Image as ImageIcon,
+  Split,
+  Wand2,
+  Loader2
 } from "lucide-react";
 import { ScopeConfigData, getDefaultScopeForPeriod, getMatchingScopeForSelection } from "./ScopeConfigModal";
+import { extractLessonKey } from "../lib/excel-parser";
 
 interface ConfigTabProps {
   subject: string;
@@ -79,6 +83,11 @@ interface ConfigTabProps {
   setTeacherHeadSignature?: (val: string | null) => void;
   creatorSignature?: string | null;
   setCreatorSignature?: (val: string | null) => void;
+
+  // AI PPCT scan triggers
+  onAiScanPpct?: () => void;
+  isScanningPpct?: boolean;
+  scanPpctNotice?: string;
 }
 
 export default function ConfigTab({
@@ -125,6 +134,9 @@ export default function ConfigTab({
   setTeacherHeadSignature,
   creatorSignature = null,
   setCreatorSignature,
+  onAiScanPpct,
+  isScanningPpct = false,
+  scanPpctNotice = "",
 }: ConfigTabProps) {
   const isCuoiKy = period && period.includes("Cuối");
 
@@ -145,6 +157,72 @@ export default function ConfigTab({
         period,
         firstHalfLessons: halfGroup === "firstHalf" ? updateList(prev?.firstHalfLessons) : (prev?.firstHalfLessons || []),
         secondHalfLessons: halfGroup === "secondHalf" ? updateList(prev?.secondHalfLessons) : (prev?.secondHalfLessons || []),
+      };
+      try {
+        localStorage.setItem("khaothi_current_scope_config", JSON.stringify(nextConfig));
+      } catch {}
+      return nextConfig;
+    });
+    markDirty();
+  };
+
+  const handleSplitLessonInline = (lesson: any, fromHalf: "firstHalf" | "secondHalf") => {
+    const key = extractLessonKey(lesson.name);
+    setScopeConfig((prev) => {
+      const firstList = [...(prev?.firstHalfLessons || [])];
+      const secondList = [...(prev?.secondHalfLessons || [])];
+      const otherList = fromHalf === "firstHalf" ? secondList : firstList;
+      if (otherList.some((l) => extractLessonKey(l.name) === key)) {
+        return prev;
+      }
+      const totalP = Math.max(1, lesson.periods || 2);
+      const firstP = 1;
+      const secondP = totalP >= 2 ? totalP - 1 : 1;
+      const baseId = String(lesson.id || "lesson").replace(/_(first|second)(_\d+)?$/, "");
+      const ts = Date.now().toString().slice(-4);
+
+      let nextFirst = firstList;
+      let nextSecond = secondList;
+      if (fromHalf === "firstHalf") {
+        nextFirst = firstList.map((l) =>
+          l.id === lesson.id ? { ...l, periods: firstP, selected: true, splitNote: `Phần nửa đầu (${firstP} tiết)` } : l
+        );
+        nextSecond = [
+          {
+            ...lesson,
+            id: `${baseId}_second_${ts}`,
+            periods: secondP,
+            selected: true,
+            halfGroup: "secondHalf",
+            splitNote: `Phần nửa sau (${secondP} tiết)`,
+          },
+          ...secondList,
+        ];
+      } else {
+        nextSecond = secondList.map((l) =>
+          l.id === lesson.id ? { ...l, periods: secondP, selected: true, splitNote: `Phần nửa sau (${secondP} tiết)` } : l
+        );
+        nextFirst = [
+          ...firstList,
+          {
+            ...lesson,
+            id: `${baseId}_first_${ts}`,
+            periods: firstP,
+            selected: true,
+            halfGroup: "firstHalf",
+            splitNote: `Phần nửa đầu (${firstP} tiết)`,
+          },
+        ];
+      }
+
+      const nextConfig: ScopeConfigData = {
+        ...prev,
+        mode: "custom",
+        subject,
+        grade,
+        period,
+        firstHalfLessons: nextFirst,
+        secondHalfLessons: nextSecond,
       };
       try {
         localStorage.setItem("khaothi_current_scope_config", JSON.stringify(nextConfig));
@@ -232,10 +310,24 @@ export default function ConfigTab({
 
           {/* Danh sách tệp đính kèm nếu có */}
           {referenceFiles.length > 0 && (
-            <div className="w-full pt-2 border-t border-indigo-800/60 text-left">
-              <div className="text-[11px] font-semibold text-indigo-300 mb-1 flex items-center gap-1.5 justify-center">
-                <FileText className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Các tệp PPCT đã tải lên ({referenceFiles.length}):</span>
+            <div className="w-full pt-2 border-t border-indigo-800/60 text-left space-y-2">
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <div className="text-[11px] font-semibold text-indigo-300 flex items-center gap-1.5">
+                  <FileText className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Các tệp PPCT đã tải lên ({referenceFiles.length}):</span>
+                </div>
+                {onAiScanPpct && (
+                  <button
+                    type="button"
+                    disabled={isScanningPpct}
+                    onClick={onAiScanPpct}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 bg-gradient-to-r from-violet-600 to-fuchsia-600 hover:from-violet-500 hover:to-fuchsia-500 disabled:opacity-60 text-white text-[11px] font-bold rounded-lg shadow-sm cursor-pointer transition-all border border-violet-300/40"
+                    title="AI tự động đọc tệp PPCT, tách chuẩn nửa đầu / nửa sau và giữ đúng bài chia tiết 2 kỳ"
+                  >
+                    {isScanningPpct ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5 text-amber-200" />}
+                    <span>{isScanningPpct ? "AI đang quét PPCT..." : "✨ AI Quét chuẩn PPCT vào bảng bài học"}</span>
+                  </button>
+                )}
               </div>
               <div className="flex flex-wrap gap-2 justify-center max-h-24 overflow-y-auto">
                 {referenceFiles.map((file, idx) => (
@@ -255,6 +347,11 @@ export default function ConfigTab({
                   </div>
                 ))}
               </div>
+              {scanPpctNotice && (
+                <div className="text-[11px] text-emerald-200 bg-emerald-950/60 border border-emerald-500/40 rounded-lg px-3 py-1 text-center font-medium">
+                  {scanPpctNotice}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -833,42 +930,72 @@ export default function ConfigTab({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-blue-50">
-                          {(scopeConfig?.firstHalfLessons || []).filter(l => l.selected).map((l, idx) => (
-                            <tr key={l.id} className="hover:bg-blue-50/40">
+                          {(scopeConfig?.firstHalfLessons || []).filter(l => l.selected).map((l, idx) => {
+                            const key = extractLessonKey(l.name);
+                            const partner = (scopeConfig?.secondHalfLessons || []).find(
+                              (s) => s.selected && extractLessonKey(s.name) === key
+                            );
+                            return (
+                            <tr key={l.id} className={partner ? "bg-violet-50/50 hover:bg-violet-50" : "hover:bg-blue-50/40"}>
                               <td className="py-1 px-1.5 text-center text-slate-500 border-r border-blue-50">{idx + 1}</td>
-                              <td className="py-1 px-2 text-slate-800 font-medium">{l.name}</td>
+                              <td className="py-1 px-2 text-slate-800 font-medium">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span>{l.name}</span>
+                                  {partner && (
+                                    <span
+                                      className="text-[9.5px] font-bold bg-violet-100 text-violet-800 border border-violet-300 px-1.5 py-0.2 rounded"
+                                      title={`Chia 2 kỳ: ${l.periods}t nửa đầu + ${partner.periods}t nửa sau`}
+                                    >
+                                      Chia 2 kỳ ({l.periods}+{partner.periods}t)
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
                               <td className="py-1 px-1 text-center border-l border-blue-50">
-                                <div className="inline-flex items-center justify-center gap-0.5 bg-slate-50 border border-slate-300 rounded px-1 py-0.5 shadow-2xs">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleUpdateLessonPeriods(l.id, "firstHalf", (l.periods || 2) - 1)}
-                                    disabled={(l.periods || 2) <= 1}
-                                    className="w-4 h-4 rounded text-slate-600 hover:text-blue-700 hover:bg-blue-100 flex items-center justify-center font-bold text-xs disabled:opacity-30 cursor-pointer"
-                                    title="Giảm 1 tiết"
-                                  >
-                                    -
-                                  </button>
-                                  <input
-                                    type="number"
-                                    min={1}
-                                    max={50}
-                                    value={l.periods || 2}
-                                    onChange={(e) => handleUpdateLessonPeriods(l.id, "firstHalf", parseInt(e.target.value, 10))}
-                                    className="w-7 text-center font-bold text-blue-900 bg-white border border-slate-200 rounded text-xs py-0.5 px-0.5 focus:ring-1 focus:ring-blue-500 outline-none"
-                                    title="Nhập số tiết cho bài này để lấy vào ma trận"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() => handleUpdateLessonPeriods(l.id, "firstHalf", (l.periods || 2) + 1)}
-                                    className="w-4 h-4 rounded text-slate-600 hover:text-blue-700 hover:bg-blue-100 flex items-center justify-center font-bold text-xs cursor-pointer"
-                                    title="Tăng 1 tiết"
-                                  >
-                                    +
-                                  </button>
+                                <div className="inline-flex items-center justify-center gap-1">
+                                  <div className="inline-flex items-center justify-center gap-0.5 bg-slate-50 border border-slate-300 rounded px-1 py-0.5 shadow-2xs">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleUpdateLessonPeriods(l.id, "firstHalf", (l.periods || 2) - 1)}
+                                      disabled={(l.periods || 2) <= 1}
+                                      className="w-4 h-4 rounded text-slate-600 hover:text-blue-700 hover:bg-blue-100 flex items-center justify-center font-bold text-xs disabled:opacity-30 cursor-pointer"
+                                      title="Giảm 1 tiết"
+                                    >
+                                      -
+                                    </button>
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={50}
+                                      value={l.periods || 2}
+                                      onChange={(e) => handleUpdateLessonPeriods(l.id, "firstHalf", parseInt(e.target.value, 10))}
+                                      className="w-7 text-center font-bold text-blue-900 bg-white border border-slate-200 rounded text-xs py-0.5 px-0.5 focus:ring-1 focus:ring-blue-500 outline-none"
+                                      title="Nhập số tiết cho bài này để lấy vào ma trận"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => handleUpdateLessonPeriods(l.id, "firstHalf", (l.periods || 2) + 1)}
+                                      className="w-4 h-4 rounded text-slate-600 hover:text-blue-700 hover:bg-blue-100 flex items-center justify-center font-bold text-xs cursor-pointer"
+                                      title="Tăng 1 tiết"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                  {!partner && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSplitLessonInline(l, "firstHalf")}
+                                      className="p-1 rounded text-slate-400 hover:text-violet-700 hover:bg-violet-100 transition-colors cursor-pointer"
+                                      title="Chia tiết bài này sang cả Nửa sau kỳ (VD: 1t nửa đầu + 2t nửa sau)"
+                                    >
+                                      <Split className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
                                 </div>
                               </td>
                             </tr>
-                          ))}
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -896,48 +1023,78 @@ export default function ConfigTab({
                           <tr>
                             <th className="py-1.5 px-2 font-semibold text-indigo-800 text-center w-8 border-r border-indigo-100/50">STT</th>
                             <th className="py-1.5 px-2 font-semibold text-indigo-800">Tên bài học</th>
-                            <th className="py-1.5 px-2 font-semibold text-indigo-800 text-center w-24 border-l border-indigo-100/50" title="Bấm + / - hoặc nhập số tiết">
+                            <th className="py-1.5 px-2 font-semibold text-indigo-800 text-center w-28 border-l border-indigo-100/50" title="Bấm + / - hoặc chia tiết 2 kỳ">
                               Số tiết (Sửa)
                             </th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-indigo-50">
-                          {(scopeConfig?.secondHalfLessons || []).filter(l => l.selected).map((l, idx) => (
-                            <tr key={l.id} className="hover:bg-indigo-50/40">
+                          {(scopeConfig?.secondHalfLessons || []).filter(l => l.selected).map((l, idx) => {
+                            const key = extractLessonKey(l.name);
+                            const partner = (scopeConfig?.firstHalfLessons || []).find(
+                              (f) => f.selected && extractLessonKey(f.name) === key
+                            );
+                            return (
+                            <tr key={l.id} className={partner ? "bg-violet-50/50 hover:bg-violet-50" : "hover:bg-indigo-50/40"}>
                               <td className="py-1 px-1.5 text-center text-slate-500 border-r border-indigo-50">{idx + 1}</td>
-                              <td className="py-1 px-2 text-slate-800 font-medium">{l.name}</td>
+                              <td className="py-1 px-2 text-slate-800 font-medium">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span>{l.name}</span>
+                                  {partner && (
+                                    <span
+                                      className="text-[9.5px] font-bold bg-violet-100 text-violet-800 border border-violet-300 px-1.5 py-0.2 rounded"
+                                      title={`Chia 2 kỳ: ${partner.periods}t nửa đầu + ${l.periods}t nửa sau`}
+                                    >
+                                      Chia 2 kỳ ({partner.periods}+{l.periods}t)
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
                               <td className="py-1 px-1 text-center border-l border-indigo-50">
-                                <div className="inline-flex items-center justify-center gap-0.5 bg-slate-50 border border-slate-300 rounded px-1 py-0.5 shadow-2xs">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleUpdateLessonPeriods(l.id, "secondHalf", (l.periods || 2) - 1)}
-                                    disabled={(l.periods || 2) <= 1}
-                                    className="w-4 h-4 rounded text-slate-600 hover:text-indigo-700 hover:bg-indigo-100 flex items-center justify-center font-bold text-xs disabled:opacity-30 cursor-pointer"
-                                    title="Giảm 1 tiết"
-                                  >
-                                    -
-                                  </button>
-                                  <input
-                                    type="number"
-                                    min={1}
-                                    max={50}
-                                    value={l.periods || 2}
-                                    onChange={(e) => handleUpdateLessonPeriods(l.id, "secondHalf", parseInt(e.target.value, 10))}
-                                    className="w-7 text-center font-bold text-indigo-900 bg-white border border-slate-200 rounded text-xs py-0.5 px-0.5 focus:ring-1 focus:ring-indigo-500 outline-none"
-                                    title="Nhập số tiết cho bài này để lấy vào ma trận"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() => handleUpdateLessonPeriods(l.id, "secondHalf", (l.periods || 2) + 1)}
-                                    className="w-4 h-4 rounded text-slate-600 hover:text-indigo-700 hover:bg-indigo-100 flex items-center justify-center font-bold text-xs cursor-pointer"
-                                    title="Tăng 1 tiết"
-                                  >
-                                    +
-                                  </button>
+                                <div className="inline-flex items-center justify-center gap-1">
+                                  <div className="inline-flex items-center justify-center gap-0.5 bg-slate-50 border border-slate-300 rounded px-1 py-0.5 shadow-2xs">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleUpdateLessonPeriods(l.id, "secondHalf", (l.periods || 2) - 1)}
+                                      disabled={(l.periods || 2) <= 1}
+                                      className="w-4 h-4 rounded text-slate-600 hover:text-indigo-700 hover:bg-indigo-100 flex items-center justify-center font-bold text-xs disabled:opacity-30 cursor-pointer"
+                                      title="Giảm 1 tiết"
+                                    >
+                                      -
+                                    </button>
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={50}
+                                      value={l.periods || 2}
+                                      onChange={(e) => handleUpdateLessonPeriods(l.id, "secondHalf", parseInt(e.target.value, 10))}
+                                      className="w-7 text-center font-bold text-indigo-900 bg-white border border-slate-200 rounded text-xs py-0.5 px-0.5 focus:ring-1 focus:ring-indigo-500 outline-none"
+                                      title="Nhập số tiết cho bài này để lấy vào ma trận"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => handleUpdateLessonPeriods(l.id, "secondHalf", (l.periods || 2) + 1)}
+                                      className="w-4 h-4 rounded text-slate-600 hover:text-indigo-700 hover:bg-indigo-100 flex items-center justify-center font-bold text-xs cursor-pointer"
+                                      title="Tăng 1 tiết"
+                                    >
+                                      +
+                                    </button>
+                                  </div>
+                                  {!partner && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSplitLessonInline(l, "secondHalf")}
+                                      className="p-1 rounded text-slate-400 hover:text-violet-700 hover:bg-violet-100 transition-colors cursor-pointer"
+                                      title="Chia tiết bài này sang cả Nửa đầu kỳ (VD: 1t nửa đầu + 2t nửa sau)"
+                                    >
+                                      <Split className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
                                 </div>
                               </td>
                             </tr>
-                          ))}
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
