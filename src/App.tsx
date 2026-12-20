@@ -7,6 +7,8 @@ import React, { useState, useRef } from "react";
 import { formatVietnameseError } from "./lib/error-formatter";
 import { generateDocx } from "./lib/docx-generator";
 import { exportStudyGuideToWord } from "./lib/docx-study-guide";
+import { exportFullBundleZip } from "./lib/zip-exporter";
+import { buildShortBundleZipName } from "./lib/export-naming";
 import {
   extractValidUserKeys,
   generateMatrixClientFallback,
@@ -65,7 +67,8 @@ import ScopeConfigModal, {
   getMatchingScopeForSelection,
   isScopeMatchingSelection,
 } from "./components/ScopeConfigModal";
-import { parsePpctLessonsFromExcel, extractLessonKey } from "./lib/excel-parser";
+import { parsePpctLessonsFromExcel, parseFullYearPpctFromExcel, extractLessonKey } from "./lib/excel-parser";
+import { saveFullYearPpct, deriveScopeFromFullYear } from "./lib/ppctFullYear";
 import ConfigTab from "./components/ConfigTab";
 import ExamWorkspace from "./components/ExamWorkspace";
 import AccountManagementTab from "./components/AccountManagementTab";
@@ -80,6 +83,7 @@ import { clientVerify, clientAdminUpdateKeys, isAccountLicensed, clientRecordGen
 import { AppLogo } from "./components/AppLogo";
 import { TEXTBOOK_GRADE_6, TEXTBOOK_GRADE_7, TEXTBOOK_GRADE_8, TEXTBOOK_GRADE_9 } from "./data/textbooks";
 import { ALL_MATH_TEXTBOOKS } from "./data/math";
+import { getDefaultExamDateLocation } from "./lib/dateLocationUtils";
 
 export default function App() {
   // Main Workflow Tabs: "config" | "study-guide" | "generate" | "accounts"
@@ -154,9 +158,15 @@ export default function App() {
   const [examFormat, setExamFormat] = useState(() => savedInitialConfig?.examFormat || "Tự luận");
 
   // Approval Signature States
-  const [examDateLocation, setExamDateLocation] = useState(() => {
-    return savedInitialConfig?.examDateLocation || localStorage.getItem("khaothi_exam_date_location") || "Hàm Yên, ngày 10 tháng 02 năm 2026";
+  const [examDateLocation, setExamDateLocationState] = useState(() => {
+    return savedInitialConfig?.examDateLocation || localStorage.getItem("khaothi_exam_date_location") || getDefaultExamDateLocation();
   });
+  const setExamDateLocation = (val: string) => {
+    setExamDateLocationState(val);
+    try {
+      localStorage.setItem("khaothi_exam_date_location", val);
+    } catch {}
+  };
   const [bghName, setBghName] = useState(() => {
     return savedInitialConfig?.bghName || localStorage.getItem("khaothi_bgh_name") || "Lê Thị Phương Trình";
   });
@@ -209,21 +219,23 @@ export default function App() {
   
   // Multi-exam codes state
   const [examCount, setExamCount] = useState<number>(2);
-  const [variantCodes, setVariantCodes] = useState<string[]>(["101", "102"]);
-  const [activeVariantCode, setActiveVariantCode] = useState<string>("101");
+  const [variantCodes, setVariantCodes] = useState<string[]>(["001", "002"]);
+  const [activeVariantCode, setActiveVariantCode] = useState<string>("001");
   const [generatingVariantCode, setGeneratingVariantCode] = useState<string | null>(null);
   const [isSequentialGenerating, setIsSequentialGenerating] = useState(false);
   const [sequentialProgress, setSequentialProgress] = useState<{ current: number; total: number; code: string } | null>(null);
   const [isCustomCodesMode, setIsCustomCodesMode] = useState(false);
-  const [rawCodesInput, setRawCodesInput] = useState("101, 102");
+  const [rawCodesInput, setRawCodesInput] = useState("001, 002");
 
-  const [activeTab, setActiveTab] = useState<"all" | "matrix" | "spec" | "exam" | "answers">("all");
+  const [activeTab, setActiveTab] = useState<"all" | "matrix" | "spec" | "exam" | "answers" | "study-guide">("all");
   const [generationStep, setGenerationStep] = useState<number>(0);
   const [isLoading, setIsLoading] = useState(false);
   const [loadingMessage, setLoadingMessage] = useState("");
   const [error, setError] = useState("");
   const [isGeneratingStudyGuide, setIsGeneratingStudyGuide] = useState(false);
+  const [isExportingZip, setIsExportingZip] = useState(false);
   const [testData, setTestData] = useState<any>(null);
+  const [lastGeneratedConfigKey, setLastGeneratedConfigKey] = useState<string>("");
   const abortControllerRef = useRef<AbortController | null>(null);
   const isPauseRef = useRef<boolean>(false);
 
@@ -294,7 +306,7 @@ export default function App() {
                 localStorage.setItem("khaothi_account_data", JSON.stringify(merged));
                 return merged;
               });
-            } else if (data && !data.success) {
+            } else if (data && !data.success && !data.isNetworkError) {
               setCurrentUser(null);
               localStorage.removeItem("khaothi_account_code");
               localStorage.removeItem("khaothi_account_data");
@@ -649,6 +661,18 @@ export default function App() {
     });
   };
 
+  const getNextVariantCode = (codes: string[]): string => {
+    const numericVals = codes
+      .map((c) => Number(String(c).trim()))
+      .filter((n) => Number.isFinite(n) && n >= 0);
+    const nextNum = numericVals.length > 0 ? Math.max(...numericVals) + 1 : 1;
+    const minDigits = Math.max(
+      3,
+      ...codes.map((c) => (/^\d+$/.test(String(c).trim()) ? String(c).trim().length : 0))
+    );
+    return String(nextNum).padStart(minDigits, "0");
+  };
+
   const handleExamCountChange = (count: number) => {
     const validCount = Math.max(1, Math.min(20, Math.floor(count) || 1));
     setExamCount(validCount);
@@ -658,8 +682,7 @@ export default function App() {
     } else {
       const existing = [...variantCodes];
       while (existing.length < validCount) {
-        const nextNum = existing.length > 0 ? Math.max(...existing.map(c => Number(c) || 100)) + 1 : 101;
-        existing.push(String(nextNum));
+        existing.push(getNextVariantCode(existing));
       }
       newCodes = existing;
     }
@@ -671,8 +694,7 @@ export default function App() {
   };
 
   const handleAddVariantCode = () => {
-    const nextCodeNum = variantCodes.length > 0 ? Math.max(...variantCodes.map(c => Number(c) || 100)) + 1 : 101;
-    const nextCode = String(nextCodeNum);
+    const nextCode = getNextVariantCode(variantCodes);
     const updated = [...variantCodes, nextCode];
     setVariantCodes(updated);
     setExamCount(updated.length);
@@ -733,12 +755,28 @@ export default function App() {
          return;
       }
 
-      // If teacher uploads an Excel PPCT file (.xlsx, .xls), automatically parse and preserve midterm split
+      // If teacher uploads an Excel PPCT file (.xlsx, .xls), parse all 4 school-year stages first
       if (/\.(xlsx|xls)$/i.test(file.name)) {
         file.arrayBuffer().then((buffer) => {
+          const fyRes = parseFullYearPpctFromExcel(buffer, subject, grade);
           const result = parsePpctLessonsFromExcel(buffer, subject, grade, period);
-          const firstHalfLessons = result.firstHalfLessons || [];
-          const secondHalfLessons = result.secondHalfLessons || [];
+
+          let firstHalfLessons = result.firstHalfLessons || [];
+          let secondHalfLessons = result.secondHalfLessons || [];
+
+          if (fyRes.lessons.length > 0) {
+            saveFullYearPpct(subject, grade, fyRes.lessons);
+            const derived = deriveScopeFromFullYear(fyRes.lessons, subject, grade, period, {
+              mode: "custom",
+              quickNoteText: `Trích xuất tự động 4 giai đoạn từ file PPCT: ${file.name}`,
+              savedPpctName: file.name,
+            });
+            if (derived.firstHalfLessons.length > 0 || derived.secondHalfLessons.length > 0) {
+              firstHalfLessons = derived.firstHalfLessons;
+              secondHalfLessons = derived.secondHalfLessons;
+            }
+          }
+
           if (firstHalfLessons.length > 0 || secondHalfLessons.length > 0) {
             setScopeConfig({
               mode: "custom",
@@ -750,12 +788,17 @@ export default function App() {
               quickNoteText: `Trích xuất tự động từ file PPCT: ${file.name}`,
               savedPpctName: file.name,
             });
+            const splitNames = fyRes.splitLessonNames.length > 0 ? fyRes.splitLessonNames : result.splitLessonNames;
             const splitInfo =
-              result.splitLessonNames && result.splitLessonNames.length > 0
-                ? ` • Phát hiện bài chia 2 nửa kỳ: ${result.splitLessonNames.join(", ")}`
+              splitNames && splitNames.length > 0
+                ? ` • Phát hiện bài chia tiết qua mốc kỳ: ${splitNames.join(", ")}`
                 : "";
+            const totalItems = firstHalfLessons.length + secondHalfLessons.length;
+            const totalP =
+              firstHalfLessons.reduce((s, l) => s + (l.periods || 1), 0) +
+              secondHalfLessons.reduce((s, l) => s + (l.periods || 1), 0);
             setScanPpctNotice(
-              `✓ Đã đọc nhanh ${result.totalLessons} mục bài (${result.totalPeriods} tiết) từ ${file.name}${splitInfo}. Có thể bấm "AI Quét chuẩn PPCT" để AI chuẩn hóa chi tiết hơn.`
+              `✓ Đã đọc nhanh ${totalItems} mục bài (${totalP} tiết) từ ${file.name}${splitInfo}. Có thể bấm "AI Quét chuẩn PPCT" để AI chuẩn hóa chi tiết hơn.`
             );
             setIsConfigSaved(false);
           }
@@ -819,12 +862,28 @@ export default function App() {
         data = await scanPpctClientFallback(payload);
       }
 
-      if (data && (data.firstHalfLessons?.length > 0 || data.secondHalfLessons?.length > 0)) {
-        const isCuoiKyPeriod = period && period.toLowerCase().includes("cuối");
-        const nextFirst = data.firstHalfLessons || [];
-        const nextSecond = isCuoiKyPeriod ? (data.secondHalfLessons || []) : [];
-        const firstKeys = new Set(nextFirst.map((l: any) => extractLessonKey(l.name)));
-        const splitLessons = nextSecond.filter((l: any) => firstKeys.has(extractLessonKey(l.name)));
+      if (data && ((Array.isArray(data.fullYearLessons) && data.fullYearLessons.length > 0) || data.firstHalfLessons?.length > 0 || data.secondHalfLessons?.length > 0)) {
+        let nextFirst = data.firstHalfLessons || [];
+        let nextSecond = (period && period.toLowerCase().includes("cuối")) ? (data.secondHalfLessons || []) : [];
+
+        if (Array.isArray(data.fullYearLessons) && data.fullYearLessons.length > 0) {
+          saveFullYearPpct(subject, grade, data.fullYearLessons);
+          const derived = deriveScopeFromFullYear(data.fullYearLessons, subject, grade, period, {
+            mode: "custom",
+            quickNoteText: data.summary || `AI đã quét chuẩn 4 giai đoạn từ ${referenceFiles.map((f) => f.name).join(", ")}`,
+            savedPpctName: `AI PPCT: ${referenceFiles[0]?.name || `${subject} ${grade}`}`,
+          });
+          if (derived.firstHalfLessons.length > 0 || derived.secondHalfLessons.length > 0) {
+            nextFirst = derived.firstHalfLessons;
+            nextSecond = derived.secondHalfLessons;
+          }
+        }
+
+        const multiStageNames = Array.isArray(data.fullYearLessons)
+          ? data.fullYearLessons
+              .filter((r: any) => [r.hk1First, r.hk1Second, r.hk2First, r.hk2Second].filter((v) => v > 0).length > 1)
+              .map((r: any) => r.name)
+          : [];
         setScopeConfig({
           mode: "custom",
           subject,
@@ -837,8 +896,8 @@ export default function App() {
         });
         setIsConfigSaved(false);
         const splitText =
-          splitLessons.length > 0
-            ? ` • Bài chia 2 nửa kỳ: ${splitLessons.map((l: any) => l.name).join(", ")}`
+          multiStageNames.length > 0
+            ? ` • Bài chia tiết qua mốc kỳ: ${multiStageNames.join(", ")}`
             : "";
         setScanPpctNotice(`✨ ${data.summary || `AI đã quét chuẩn ${nextFirst.length + nextSecond.length} mục bài học`}${splitText}`);
       } else {
@@ -869,6 +928,33 @@ export default function App() {
     }
     setError("");
     setIsConfigSaved(true);
+
+    const currentCoreConfigKey = JSON.stringify({
+      subject,
+      grade: String(grade),
+      period,
+      examFormat,
+      scopeConfig,
+    });
+
+    const isDifferentFromCurrentExam = Boolean(
+      testData &&
+      (
+        (lastGeneratedConfigKey && lastGeneratedConfigKey !== currentCoreConfigKey) ||
+        (testData.subject && testData.subject !== subject) ||
+        (testData.grade && String(testData.grade) !== String(grade)) ||
+        (testData.period && testData.period !== period) ||
+        (testData.examFormat && testData.examFormat !== examFormat)
+      )
+    );
+
+    if (isDifferentFromCurrentExam) {
+      setTestData(null);
+      setLoadedGuideData(null);
+      setActiveTab("all");
+      setGenerationStep(0);
+      setLastGeneratedConfigKey("");
+    }
 
     try {
       localStorage.setItem("khaothi_department_name", departmentName);
@@ -903,11 +989,15 @@ export default function App() {
       }));
     } catch {}
 
-    setSaveToast(`✓ Đã lưu cấu hình bài kiểm tra ${subject} ${grade} (${period}) thành công! Đang chuyển sang Tab Tạo đề...`);
+    setSaveToast(
+      isDifferentFromCurrentExam
+        ? `✓ Đã lưu cấu hình mới (${subject} ${grade} - ${period}) và sẵn sàng tạo đề mới!`
+        : `✓ Đã lưu cấu hình bài kiểm tra ${subject} ${grade} (${period}) thành công! Đang chuyển sang Tab Tạo đề...`
+    );
     
     setTimeout(() => {
       setMainTab("generate");
-    }, 400);
+    }, 300);
 
     setTimeout(() => {
       setSaveToast(null);
@@ -952,8 +1042,10 @@ export default function App() {
     setIsLoading(true);
     setError("");
     setTestData(null);
+    setLoadedGuideData(null);
+    setActiveTab("all");
 
-    const firstCode = variantCodes[0] || "101";
+    const firstCode = variantCodes[0] || "001";
     setActiveVariantCode(firstCode);
 
     abortControllerRef.current = new AbortController();
@@ -1132,6 +1224,10 @@ export default function App() {
 
       const combinedData = {
         ...matrixData,
+        subject,
+        grade: String(grade),
+        period,
+        examFormat,
         matrix: matrixData.matrix,
         specification: specData.specification,
         departmentName: departmentName.trim() || "XÃ HÀM YÊN",
@@ -1142,6 +1238,15 @@ export default function App() {
         examVariants: []
       };
 
+      setLastGeneratedConfigKey(
+        JSON.stringify({
+          subject,
+          grade: String(grade),
+          period,
+          examFormat,
+          scopeConfig,
+        })
+      );
       setTestData(combinedData);
 
       // BƯỚC 3 & 4: Biên soạn Đề kiểm tra & Đáp án theo từng phần
@@ -1474,7 +1579,7 @@ export default function App() {
   };
 
   const handleGenerateStudyGuide = async () => {
-    executeProtectedDownload("Tạo và Tải File Đề Cương Ôn Tập", async () => {
+    executeProtectedDownload("Tạo Đề Cương Ôn Tập", async () => {
       if (!hasValidApiKey) {
         setIsApiKeyModalOpen(true);
         setError("⚠️ Bắt buộc nhập API Key: Quý Thầy/Cô chưa có Gemini API Key cá nhân. Vui lòng tự nhập API Key trong hộp thoại Cài đặt API Key để tạo đề cương!");
@@ -1486,6 +1591,7 @@ export default function App() {
       }
 
       setIsGeneratingStudyGuide(true);
+      setActiveTab("study-guide");
       setError("");
 
       try {
@@ -1541,11 +1647,104 @@ export default function App() {
           }
         }
 
-        await exportStudyGuideToWord(studyGuideData);
+        const enrichedGuide = {
+          ...studyGuideData,
+          subject: studyGuideData?.subject || subject,
+          grade: String(studyGuideData?.grade || grade),
+          period: studyGuideData?.period || period,
+          schoolName: studyGuideData?.schoolName || schoolName.trim() || "TRƯỜNG THCS TÂN LOAN",
+          departmentName: studyGuideData?.departmentName || departmentName.trim() || "XÃ HÀM YÊN",
+          schoolYear: studyGuideData?.schoolYear || schoolYear.trim() || "2026 - 2027",
+        };
+        setLoadedGuideData(enrichedGuide);
+        setActiveTab("study-guide");
+        setSaveToast(`✓ Đã tạo xong Đề cương ôn tập! Hãy xem kiểm tra — đạt yêu cầu bấm "Tải Đề cương" hoặc "Tải ZIP", chưa ưng ý bấm "Soạn lại".`);
+        setTimeout(() => setSaveToast(null), 6000);
       } catch (err: any) {
-        setError(err?.message || "Lỗi khi tạo và xuất Đề cương ôn tập.");
+        setError(err?.message || "Lỗi khi tạo Đề cương ôn tập.");
       } finally {
         setIsGeneratingStudyGuide(false);
+      }
+    });
+  };
+
+  const handleDownloadStudyGuideDocx = () => {
+    executeProtectedDownload("Tải File Word Đề Cương Ôn Tập", async () => {
+      if (!loadedGuideData) {
+        setError("Chưa có Đề cương ôn tập để tải. Vui lòng tạo Đề cương trước.");
+        return;
+      }
+      try {
+        await exportStudyGuideToWord(loadedGuideData);
+      } catch (err: any) {
+        setError(err?.message || "Lỗi khi tải tệp Word Đề cương ôn tập.");
+      }
+    });
+  };
+
+  const handleDownloadBundleZip = (overrideGuideData?: any) => {
+    const activeGuide = overrideGuideData || loadedGuideData;
+    executeProtectedDownload("Tải Toàn Bộ File Nén (.zip)", async () => {
+      if (!testData && !activeGuide) {
+        setError("Vui lòng tạo Đề kiểm tra hoặc Đề cương ôn tập trước khi tải file nén.");
+        return;
+      }
+      setIsExportingZip(true);
+      setError("");
+      try {
+        const examExportData = testData
+          ? {
+              ...testData,
+              subject: subject || testData.subject || "Tin học",
+              grade: grade || testData.grade || "8",
+              period: period || testData.period || "Cuối học kỳ I",
+              examFormat: examFormat || testData.examFormat || "Tự luận",
+              endContent: testData.endContent,
+              departmentName: departmentName.trim() || "XÃ HÀM YÊN",
+              schoolName: schoolName.trim() || "TRƯỜNG THCS TÂN LOAN",
+              time: examTime.trim() || "45 phút",
+              schoolYear: schoolYear.trim() || "2026 - 2027",
+              examDateLocation,
+              bghName,
+              teacherHeadName,
+              creatorName,
+              bghSignature,
+              teacherHeadSignature,
+              creatorSignature,
+            }
+          : null;
+
+        const guideExportData = activeGuide
+          ? {
+              ...activeGuide,
+              subject: activeGuide.subject || subject || "Tin học",
+              grade: String(activeGuide.grade || grade || "8"),
+              period: activeGuide.period || period || "Cuối học kỳ I",
+              schoolName: activeGuide.schoolName || schoolName.trim() || "TRƯỜNG THCS TÂN LOAN",
+              departmentName: activeGuide.departmentName || departmentName.trim() || "XÃ HÀM YÊN",
+              schoolYear: activeGuide.schoolYear || schoolYear.trim() || "2026 - 2027",
+            }
+          : null;
+
+        const result = await exportFullBundleZip({
+          examData: examExportData,
+          studyGuideData: guideExportData,
+          meta: {
+            subject: examExportData?.subject || guideExportData?.subject || subject,
+            grade: examExportData?.grade || guideExportData?.grade || grade,
+            period: examExportData?.period || guideExportData?.period || period,
+            schoolYear: examExportData?.schoolYear || guideExportData?.schoolYear || schoolYear,
+          },
+        });
+
+        setSaveToast(
+          `✓ Đã tải file nén "${result.zipFilename}" gồm ${result.includedFiles.length} tệp Word!`
+        );
+        setTimeout(() => setSaveToast(null), 5000);
+      } catch (err: any) {
+        setError(err?.message || "Lỗi khi nén và tải bộ hồ sơ (.zip).");
+      } finally {
+        setIsExportingZip(false);
       }
     });
   };
@@ -1644,6 +1843,7 @@ export default function App() {
     if (variants.length > 0) {
       const codes = variants.map((v: any) => v.code);
       setVariantCodes(codes);
+      setRawCodesInput(codes.join(", "));
       setExamCount(codes.length);
       setActiveVariantCode(exam.code || codes[0]);
     }
@@ -1678,7 +1878,7 @@ export default function App() {
     if (found) return found;
     if (variants.length > 0) return variants[0];
     return {
-      code: activeVariantCode || "101",
+      code: activeVariantCode || "001",
       title: testData.title,
       mcq: testData.mcq || [],
       tf: testData.tf || [],
@@ -1805,15 +2005,33 @@ export default function App() {
                   </button>
                 )}
 
-                <button
-                  onClick={handleGenerateStudyGuide}
-                  disabled={isGeneratingStudyGuide}
-                  className="bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] px-3 py-1 rounded-md text-xs font-semibold transition-all flex items-center gap-1.5 text-white shadow hover:shadow-md cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                  title="Tạo Đề cương ôn tập cho học sinh dựa trên cấu trúc đề"
-                >
-                  {isGeneratingStudyGuide ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileText className="w-3.5 h-3.5" />}
-                  <span className="hidden sm:inline">{isGeneratingStudyGuide ? "Đang tạo..." : "Tạo Đề cương"}</span>
-                </button>
+                {loadedGuideData ? (
+                  <button
+                    onClick={handleDownloadStudyGuideDocx}
+                    disabled={isGeneratingStudyGuide}
+                    className="bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] px-3 py-1 rounded-md text-xs font-semibold transition-all flex items-center gap-1.5 text-white shadow hover:shadow-md cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    title="Tải file Word Đề cương ôn tập đã tạo về máy"
+                  >
+                    {isGeneratingStudyGuide ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    <span className="hidden sm:inline">
+                      {isGeneratingStudyGuide ? "Đang soạn lại..." : "Tải Đề cương"}
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    onClick={handleGenerateStudyGuide}
+                    disabled={isGeneratingStudyGuide}
+                    className="bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] px-3 py-1 rounded-md text-xs font-semibold transition-all flex items-center gap-1.5 text-white shadow hover:shadow-md cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    title="Tạo và xem trước Đề cương ôn tập bám sát cấu trúc đề"
+                  >
+                    {isGeneratingStudyGuide ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileText className="w-3.5 h-3.5" />}
+                    <span className="hidden sm:inline">{isGeneratingStudyGuide ? "Đang tạo..." : "Tạo Đề cương"}</span>
+                  </button>
+                )}
 
                 <button
                   onClick={handleDownloadAll}
@@ -1822,8 +2040,34 @@ export default function App() {
                   <Download className="w-3.5 h-3.5" />
                   <span>
                     {testData.examVariants && testData.examVariants.length > 1
-                      ? `Xuất toàn bộ (${testData.examVariants.length} Mã)`
+                      ? `Xuất Word (${testData.examVariants.length} Mã)`
                       : "Xuất Word"}
+                  </span>
+                </button>
+
+                <button
+                  onClick={() => handleDownloadBundleZip()}
+                  disabled={isExportingZip}
+                  className={`${
+                    loadedGuideData
+                      ? "bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold"
+                      : "bg-indigo-600 hover:bg-indigo-500 text-white font-semibold"
+                  } active:scale-[0.98] px-3 py-1 rounded-md text-xs transition-all flex items-center gap-1.5 shadow hover:shadow-md cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed`}
+                  title={`Tải toàn bộ file nén: ${buildShortBundleZipName({ subject, grade, period, schoolYear })}${
+                    loadedGuideData ? " (Bao gồm Đề thi + Đề cương ôn tập)" : " (Bao gồm trọn bộ các mã đề thi)"
+                  }`}
+                >
+                  {isExportingZip ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <FolderArchive className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {isExportingZip
+                      ? "Đang nén..."
+                      : loadedGuideData
+                        ? "Tải ZIP (Đề + ĐC)"
+                        : "Tải bộ ZIP"}
                   </span>
                 </button>
               </div>
@@ -1996,6 +2240,10 @@ export default function App() {
                 setIsStorageModalOpen(true);
               }}
               loadedGuideData={loadedGuideData}
+              onStudyGuideChange={(data) => setLoadedGuideData(data)}
+              hasExamData={Boolean(testData)}
+              isExportingZip={isExportingZip}
+              onDownloadBundleZip={(guideData) => handleDownloadBundleZip(guideData)}
             />
           </div>
         ) : mainTab === "accounts" ? (
@@ -2014,6 +2262,7 @@ export default function App() {
             examFormat={examFormat}
             scopeConfig={scopeConfig}
             examDateLocation={examDateLocation}
+            setExamDateLocation={setExamDateLocation}
             bghName={bghName}
             teacherHeadName={teacherHeadName}
             creatorName={creatorName}
@@ -2058,6 +2307,11 @@ export default function App() {
             onSwitchToStudyGuideTab={() => setMainTab("study-guide")}
             onGenerateStudyGuide={handleGenerateStudyGuide}
             isGeneratingStudyGuide={isGeneratingStudyGuide}
+            studyGuideData={loadedGuideData}
+            onDownloadStudyGuide={handleDownloadStudyGuideDocx}
+            onDownloadBundleZip={() => handleDownloadBundleZip()}
+            isExportingZip={isExportingZip}
+            onSaveStudyGuide={handleSaveStudyGuideRecord}
             onSaveExamRecord={handleSaveExamRecord}
             onOpenStorageModal={() => {
               setStorageModalDefaultTab("exams");

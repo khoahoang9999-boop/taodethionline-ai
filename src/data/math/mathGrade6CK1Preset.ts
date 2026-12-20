@@ -17,7 +17,7 @@ export const MATH_GRADE_6_CK1_STANDARD_TEST = {
   examFormat: "Tự luận",
   title: "ĐỀ KIỂM TRA CUỐI HỌC KÌ 1 – NĂM HỌC 2026-2027",
   endContent: "Vai trò của đối xứng trong thế giới tự nhiên",
-  code: "101",
+  code: "001",
   objectives: {
     knowledge: [
       "Số học: Số tự nhiên và tập hợp các số tự nhiên. Thứ tự trong tập hợp các số tự nhiên. Các phép tính với số tự nhiên. Phép tính luỹ thừa với số mũ tự nhiên. Tính chia hết trong tập hợp các số tự nhiên. Số nguyên tố. Ước chung và bội chung. Số nguyên âm và tập hợp các số nguyên. Thứ tự trong tập hợp các số nguyên. Các phép tính với số nguyên. Tính chia hết trong tập hợp các số nguyên.",

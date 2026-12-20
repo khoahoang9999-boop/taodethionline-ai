@@ -1,5 +1,5 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getFirestore, collection, doc, getDoc, setDoc, updateDoc, deleteDoc, getDocs, writeBatch, limit, query } from 'firebase/firestore';
+import { getFirestore, collection, doc, getDoc, setDoc, updateDoc, deleteDoc, getDocs, writeBatch, limit, query } from 'firebase/firestore/lite';
 import firebaseConfigRaw from './firebase-applet-config.json';
 import path from 'path';
 import fs from 'fs';
@@ -150,7 +150,7 @@ export function formatDateVN(dateStr?: string): string {
   return dateStr;
 }
 
-const DELETED_REGISTRY_DOC_ID = "__DELETED_REGISTRY__";
+const DELETED_REGISTRY_DOC_ID = "SYSTEM_DELETED_REGISTRY";
 const LOCAL_DELETED_FILE = path.join(process.cwd(), "server-data", "deleted_accounts.json");
 const TMP_DELETED_FILE = path.join("/tmp", "deleted_accounts.json");
 

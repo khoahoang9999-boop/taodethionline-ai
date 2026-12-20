@@ -6,6 +6,8 @@
  * Python Matplotlib code, and automatic Word (.docx) 2-column embedding.
  */
 
+import { fixDiagramSvg } from "./svgDiagramFixer";
+
 export interface MathFigureData {
   hasFigure?: boolean;
   figureSvg?: string;
@@ -501,7 +503,7 @@ export async function svgToPngBuffer(svgString: string, width = 450, height = 30
       if (typeof window === "undefined" || typeof document === "undefined") {
         return resolve(null);
       }
-      const svgClean = (svgString || "").trim();
+      const svgClean = fixDiagramSvg((svgString || "").trim());
       if (!svgClean.includes("<svg")) return resolve(null);
 
       // Ensure proper width, height and namespaces

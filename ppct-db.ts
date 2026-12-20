@@ -1,5 +1,5 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getFirestore, collection, doc, getDoc, setDoc, updateDoc, deleteDoc, getDocs, writeBatch, limit, query, where } from 'firebase/firestore';
+import { getFirestore, collection, doc, getDoc, setDoc, updateDoc, deleteDoc, getDocs, writeBatch, limit, query, where } from 'firebase/firestore/lite';
 import firebaseConfigRaw from './firebase-applet-config.json';
 import path from 'path';
 import fs from 'fs';

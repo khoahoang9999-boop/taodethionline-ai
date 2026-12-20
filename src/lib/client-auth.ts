@@ -1,13 +1,15 @@
 import { initializeApp, getApps, getApp } from "firebase/app";
 import {
   getFirestore,
+  initializeFirestore,
   collection,
   doc,
   getDoc,
   getDocs,
   setDoc,
   updateDoc,
-  deleteDoc
+  deleteDoc,
+  type Firestore
 } from "firebase/firestore";
 import firebaseConfigRaw from "../../firebase-applet-config.json";
 
@@ -25,14 +27,24 @@ const fallbackConfig = {
 };
 
 const firebaseConfig = (firebaseConfigRaw && (firebaseConfigRaw as any).projectId) ? firebaseConfigRaw : fallbackConfig;
+let cachedClientDb: Firestore | null = null;
 
-function getClientDb() {
+function getClientDb(): Firestore {
+  if (cachedClientDb) return cachedClientDb;
   const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-  return getFirestore(
-    app,
+  const databaseId =
     (firebaseConfig as any).firestoreDatabaseId ||
-      "ai-studio-remixtokimtra178-eea5e342-e96f-47b5-9bae-cee722f798ff"
-  );
+    "ai-studio-remixtokimtra178-eea5e342-e96f-47b5-9bae-cee722f798ff";
+  try {
+    cachedClientDb = initializeFirestore(
+      app,
+      { experimentalAutoDetectLongPolling: true },
+      databaseId
+    );
+  } catch {
+    cachedClientDb = getFirestore(app, databaseId);
+  }
+  return cachedClientDb;
 }
 
 export function getVietnamDateParts(d: Date = new Date()): {
@@ -210,7 +222,7 @@ export async function clientRegister(
     const normNewUser = normalizeVietnameseName(cleanUser);
     let isDuplicate = false;
     snap.forEach((d) => {
-      if (d.id === "__DELETED_REGISTRY__") return;
+      if (d.id === "SYSTEM_DELETED_REGISTRY") return;
       const data = d.data();
       const existingUser = (data.username || "").toLowerCase().trim();
       if (existingUser === cleanUser || normalizeVietnameseName(existingUser) === normNewUser) {
@@ -310,11 +322,12 @@ export async function clientLogin(
   }
 
   let serverErrorMsg: string | null = null;
+  let serverUnreachable = false;
   const vnNow = getVietnamDateParts();
   const clientTimeStr = vnNow.dateTimeVN;
   const clientDateStr = vnNow.todayISO;
 
-  // 1. Try Server Endpoint First (Unified robust auth logic)
+  // 1. Try Server Endpoint First (Unified robust auth logic — same Firestore DB)
   try {
     const res = await fetch("/api/auth/login", {
       method: "POST",
@@ -344,17 +357,29 @@ export async function clientLogin(
       }
       if (data && data.error) {
         serverErrorMsg = data.error;
-        // Only return immediately on explicit lock/device limit errors; for NOT_FOUND or PASSWORD_MISMATCH, also verify against client Firestore
-        if (data.code === "LOCKED" || data.code === "MAX_DEVICES") {
+        // Return immediately on definitive server auth responses (4xx) — avoid redundant client Firestore read
+        if (res.status < 500) {
           return data;
         }
       }
+    } else {
+      serverUnreachable = true;
     }
   } catch (serverErr) {
+    serverUnreachable = true;
     console.warn("Server auth endpoint unavailable, falling back to direct Firestore...", serverErr);
   }
 
-  // 2. Direct Firestore Client Fallback
+  // If browser is offline, avoid firing a doomed direct Firestore network request
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return {
+      success: false,
+      isNetworkError: true,
+      error: "Không có kết nối mạng. Vui lòng kiểm tra kết nối Internet và thử lại."
+    };
+  }
+
+  // 2. Direct Firestore Client Fallback (only when server is unreachable or returned 5xx)
   const normInput = normalizeVietnameseName(lookupName);
   const digitsInput = lookupName.replace(/[^0-9]/g, "");
   const isAdminUser =
@@ -384,7 +409,7 @@ export async function clientLogin(
     } catch {}
 
     snap.forEach((d) => {
-      if (d.id === "__DELETED_REGISTRY__") {
+      if (d.id === "SYSTEM_DELETED_REGISTRY") {
         const regData = d.data();
         if (Array.isArray(regData.deletedIds)) {
           regData.deletedIds.forEach((id: any) => localDeletedIds.add(String(id).toUpperCase()));
@@ -411,7 +436,7 @@ export async function clientLogin(
 
     const candidateDocs: any[] = [];
     snap.forEach((d) => {
-      if (d.id === "__DELETED_REGISTRY__") return;
+      if (d.id === "SYSTEM_DELETED_REGISTRY") return;
       const data = d.data();
       const isAccAdmin = d.id === "123456" || d.id.toUpperCase() === "ADMIN123" || (data.username || "").toLowerCase() === "admin";
       if (!isAccAdmin && (data.isDeleted === true || localDeletedIds.has(d.id.toUpperCase()))) return;
@@ -442,7 +467,7 @@ export async function clientLogin(
 
     if (!matchingDoc && isAdminUser && isAdminPass) {
       snap.forEach((d) => {
-        if (matchingDoc || d.id === "__DELETED_REGISTRY__") return;
+        if (matchingDoc || d.id === "SYSTEM_DELETED_REGISTRY") return;
         const data = d.data();
         if ((data.username || "").toLowerCase() === "admin" || (data.customerName || "").toLowerCase().includes("admin") || d.id === "123456" || d.id === "ADMIN123") {
           matchingDoc = d;
@@ -573,7 +598,35 @@ export async function clientLogin(
       };
     }
   } catch (firestoreErr) {
-    console.error("Firestore auth check error:", firestoreErr);
+    console.warn("Firestore auth fallback unavailable:", firestoreErr);
+    if (isAdminUser && isAdminPass) {
+      return {
+        success: true,
+        account: {
+          id: "123456",
+          username: "admin",
+          customerName: "admin",
+          password: "123456",
+          phone: "0989.982.818",
+          notes: "Tài khoản Quản trị viên (Admin)",
+          avatar: "",
+          expiryDate: "2099-12-31",
+          isLicensed: true,
+          trialCount: 0,
+          isTrialLocked: false,
+          maxDevices: 999,
+          deviceCount: 1,
+          apiKeys: []
+        }
+      };
+    }
+    if (serverUnreachable) {
+      return {
+        success: false,
+        isNetworkError: true,
+        error: "Không thể kết nối máy chủ xác thực. Vui lòng thử lại sau giây lát."
+      };
+    }
   }
 
   // Emergency fallback if Admin logs in with valid credentials when Firestore is unreachable or empty
@@ -601,6 +654,7 @@ export async function clientLogin(
 
   return {
     success: false,
+    isNetworkError: serverUnreachable,
     error: serverErrorMsg || "Tên đăng nhập hoặc Mật khẩu không chính xác. Vui lòng kiểm tra lại thông tin hoặc liên hệ Quản trị viên."
   };
 }
@@ -665,7 +719,7 @@ export async function clientAdminGetAccounts(pin: string): Promise<any[]> {
       const db = getClientDb();
       const snap = await getDocs(collection(db, "accounts"));
       snap.forEach((d) => {
-        if (d.id === "__DELETED_REGISTRY__") {
+        if (d.id === "SYSTEM_DELETED_REGISTRY") {
           const regData = d.data();
           if (Array.isArray(regData.deletedIds)) {
             regData.deletedIds.forEach((id: any) => deletedSet.add(String(id).toUpperCase()));
@@ -681,7 +735,7 @@ export async function clientAdminGetAccounts(pin: string): Promise<any[]> {
 
   return accounts.filter((a: any) => {
     const idUpper = (a.id || "").toUpperCase();
-    return idUpper !== "__DELETED_REGISTRY__" && !deletedSet.has(idUpper) && !a.isDeleted;
+    return idUpper !== "SYSTEM_DELETED_REGISTRY" && !deletedSet.has(idUpper) && !a.isDeleted;
   });
 }
 
@@ -768,10 +822,12 @@ export async function clientAdminDeleteAccount(pin: string, id: string): Promise
     if (d && d.success) serverOk = true;
   } catch {}
 
+  if (serverOk) return true;
+
   try {
     const db = getClientDb();
-    // Record tombstone in accounts/__DELETED_REGISTRY__
-    const regRef = doc(db, "accounts", "__DELETED_REGISTRY__");
+    // Record tombstone in accounts/SYSTEM_DELETED_REGISTRY
+    const regRef = doc(db, "accounts", "SYSTEM_DELETED_REGISTRY");
     const regSnap = await getDoc(regRef);
     const existingIds: string[] = regSnap.exists() && Array.isArray(regSnap.data()?.deletedIds)
       ? regSnap.data().deletedIds
@@ -784,7 +840,7 @@ export async function clientAdminDeleteAccount(pin: string, id: string): Promise
     await deleteDoc(doc(db, "accounts", normId));
     return true;
   } catch {
-    return serverOk;
+    return false;
   }
 }
 
@@ -793,11 +849,15 @@ export async function clientAdminDeleteAccount(pin: string, id: string): Promise
  */
 export async function clientAdminResetDevices(pin: string, id: string): Promise<boolean> {
   try {
-    await fetch("/api/admin/accounts/reset-devices", {
+    const res = await fetch("/api/admin/accounts/reset-devices", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ adminKey: pin, id })
     });
+    if (res.ok) {
+      const data = await res.json();
+      if (data && data.success) return true;
+    }
   } catch {}
 
   try {
@@ -814,11 +874,15 @@ export async function clientAdminResetDevices(pin: string, id: string): Promise<
  */
 export async function clientAdminToggleStatus(pin: string, id: string, currentStatus?: string): Promise<boolean> {
   try {
-    await fetch("/api/admin/accounts/toggle-status", {
+    const res = await fetch("/api/admin/accounts/toggle-status", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ adminKey: pin, id })
     });
+    if (res.ok) {
+      const data = await res.json();
+      if (data && data.success) return true;
+    }
   } catch {}
 
   try {
@@ -1207,23 +1271,33 @@ export async function clientRecordGeneration(
 export async function clientSyncActiveSeconds(id: string, activeSeconds: number): Promise<void> {
   if (!id) return;
   try {
-    fetch("/api/account/sync-active-time", {
+    const res = await fetch("/api/account/sync-active-time", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id, activeSeconds })
-    }).catch(() => {});
+    });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (data && data.success) return;
+    }
   } catch {}
+
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+
   try {
     const db = getClientDb();
     let docRef = doc(db, "accounts", id);
     let snap = await getDoc(docRef);
     if (!snap.exists()) {
       docRef = doc(db, "accounts", id.toUpperCase());
+      snap = await getDoc(docRef);
     }
-    await updateDoc(docRef, {
-      activeSecondsToday: activeSeconds,
-      todayActiveSeconds: activeSeconds
-    });
+    if (snap.exists()) {
+      await updateDoc(docRef, {
+        activeSecondsToday: activeSeconds,
+        todayActiveSeconds: activeSeconds
+      });
+    }
   } catch {}
 }
 

@@ -307,7 +307,7 @@ export function SavedStorageModal({
                       </p>
                       <p className="flex items-center gap-1.5">
                         <Layers className="w-3.5 h-3.5 text-slate-400" />
-                        <span>Mã đề: <b className="text-amber-700">{(exam.examVariants || []).map((v: any) => v.code).join(", ") || exam.code || "101"}</b></span>
+                        <span>Mã đề: <b className="text-amber-700">{(exam.examVariants || []).map((v: any) => v.code).join(", ") || exam.code || "001"}</b></span>
                         <span className="text-slate-400">•</span>
                         <span>Thời gian: {exam.time || "45 phút"}</span>
                       </p>

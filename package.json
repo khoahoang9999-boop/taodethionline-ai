@@ -24,6 +24,7 @@
     "firebase": "^12.17.1",
     "firebase-admin": "^14.2.0",
     "formdata-polyfill": "^4.0.10",
+    "jszip": "^3.10.2",
     "lucide-react": "^0.546.0",
     "mammoth": "^1.12.1",
     "motion": "^12.23.24",

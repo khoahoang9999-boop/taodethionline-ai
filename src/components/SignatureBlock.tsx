@@ -1,4 +1,5 @@
 import React from "react";
+import { getDefaultExamDateLocation } from "../lib/dateLocationUtils";
 
 export interface SignatureBlockProps {
   examDateLocation?: string;
@@ -11,7 +12,7 @@ export interface SignatureBlockProps {
 }
 
 export default function SignatureBlock({
-  examDateLocation = "Hàm Yên, ngày 10 tháng 02 năm 2026",
+  examDateLocation,
   bghName,
   bghSignature,
   teacherHeadName,
@@ -30,7 +31,7 @@ export default function SignatureBlock({
   return (
     <div className="mt-8 pt-4 border-t border-slate-200 text-black font-times print:break-inside-avoid">
       <div className="text-right italic text-[13pt] mb-3 text-slate-800">
-        {examDateLocation || "Hàm Yên, ngày 10 tháng 02 năm 2026"}
+        {examDateLocation?.trim() || getDefaultExamDateLocation()}
       </div>
       <div
         className="grid gap-4 text-center items-start"

@@ -15,6 +15,7 @@ import { saveAs } from "file-saver";
 import { StudyGuideData } from "./docx-generator";
 import { svgToPngBuffer } from "./math-figures";
 import { formatAnswerLines, parseAppliedQuestion } from "./formatter";
+import { buildShortStudyGuideDocxName } from "./export-naming";
 
 const COMMON_FONT = "Times New Roman";
 const BASE_SIZE = 26; // 13pt
@@ -226,7 +227,9 @@ async function createImageParagraph(dataUrl: string): Promise<Paragraph> {
   });
 }
 
-export async function exportStudyGuideToWord(data: StudyGuideData) {
+export async function buildStudyGuideDocxBlob(
+  data: StudyGuideData
+): Promise<{ blob: Blob; filename: string }> {
   // SVG Pre-processing
   const arrays = [data.mcq, data.tf, data.shortAnswer, data.applied];
   for (const arr of arrays) {
@@ -794,23 +797,18 @@ export async function exportStudyGuideToWord(data: StudyGuideData) {
 
   const doc = new Document({ sections });
   const blob = await Packer.toBlob(doc);
-  
-  const sanitizeName = (str: string) => {
-    if (!str) return "";
-    return str
-      .normalize("NFD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .replace(/đ/g, "d")
-      .replace(/Đ/g, "D")
-      .replace(/[^a-zA-Z0-9]/g, "_")
-      .replace(/_+/g, "_")
-      .replace(/^_|_$/g, "");
-  };
+  const filename = buildShortStudyGuideDocxName({
+    subject: data.subject || "Tin học",
+    grade: data.grade || "8",
+    period: data.period || "Cuối học kỳ I",
+    schoolYear: data.schoolYear || "2026-2027",
+  });
 
-  const cleanSubject = sanitizeName(data.subject || "Tin_hoc");
-  const cleanSchool = sanitizeName(data.schoolName || "THCS");
-  const cleanPeriod = sanitizeName(data.period || "Kiem_tra");
-  const cleanGrade = data.grade || "8";
-  
-  saveAs(blob, `De_Cuong_On_Tap_${cleanSubject}_${cleanGrade}_${cleanPeriod}_${cleanSchool}.docx`);
+  return { blob, filename };
 }
+
+export async function exportStudyGuideToWord(data: StudyGuideData) {
+  const { blob, filename } = await buildStudyGuideDocxBlob(data);
+  saveAs(blob, filename);
+}
+

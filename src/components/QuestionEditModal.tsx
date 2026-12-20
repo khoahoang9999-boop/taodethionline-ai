@@ -1,7 +1,9 @@
 import React, { useState, useEffect } from "react";
 import { formatVietnameseError } from "../lib/error-formatter";
 import { extractValidUserKeys, regenerateQuestionClientFallback } from "../lib/client-ai-fallback";
-import { X, Sparkles, Edit3, Loader2, Check, AlertCircle, Plus, Trash2, HelpCircle, Image as ImageIcon } from "lucide-react";
+import { X, Sparkles, Edit3, Loader2, Check, AlertCircle, Plus, Trash2, HelpCircle, Image as ImageIcon, Table as TableIcon } from "lucide-react";
+import PracticeTableView, { PracticeTable } from "./PracticeTableView";
+import MathFigureDisplay from "./MathFigureDisplay";
 
 interface Breakdown {
   criteria: string;
@@ -35,7 +37,11 @@ interface Applied {
   question: string;
   answer: string;
   pointsBreakdown?: Breakdown[];
+  practiceTable?: PracticeTable | null;
   imageUrl?: string;
+  hasFigure?: boolean;
+  figureSvg?: string;
+  figureDescription?: string;
 }
 
 interface ShortAnswerQuestion {
@@ -152,6 +158,11 @@ export default function QuestionEditModal({
         id: questionData.id || questionId,
         question: questionData.question || "",
         answer: questionData.answer || "",
+        imageUrl: questionData.imageUrl || "",
+        practiceTable: questionData.practiceTable || null,
+        hasFigure: questionData.hasFigure || false,
+        figureSvg: questionData.figureSvg || "",
+        figureDescription: questionData.figureDescription || "",
         pointsBreakdown: questionData.pointsBreakdown && questionData.pointsBreakdown.length > 0
           ? questionData.pointsBreakdown.map((p: any) => ({ ...p }))
           : [
@@ -365,10 +376,41 @@ export default function QuestionEditModal({
                 <textarea
                   value={customPrompt}
                   onChange={(e) => setCustomPrompt(e.target.value)}
-                  placeholder="Ví dụ: Soạn lại câu này hỏi về cách tạo liên kết Hyperlink trong văn bản, đáp án đúng là C..."
+                  placeholder="Ví dụ: Soạn bài thực hành kẻ bảng tính Excel tính tổng và điểm trung bình, hoặc soạn bài chèn hình ảnh vào văn bản Word kèm mẫu minh họa..."
                   rows={3}
                   className="w-full text-sm border border-gray-300 rounded-lg p-3 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-gray-800 placeholder-gray-400"
                 />
+                {questionType === "applied" && !(subject || "").toLowerCase().includes("toán") && (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-semibold text-gray-500 flex items-center gap-1 mr-1">
+                      <TableIcon className="w-3.5 h-3.5 text-emerald-600" />
+                      Gợi ý lệnh nhanh:
+                    </span>
+                    {[
+                      {
+                        label: "Kẻ bảng tính Excel (công thức)",
+                        prompt: "Soạn bài thực hành kẻ bảng tính Excel mẫu có đầy đủ cột A, B, C và dòng 1, 2, 3, để dấu ? ở cột cần tính toán và yêu cầu học sinh lập công thức SUM/AVERAGE/IF."
+                      },
+                      {
+                        label: "Kẻ bảng biểu Word",
+                        prompt: "Soạn bài thực hành soạn thảo văn bản Word yêu cầu học sinh kẻ bảng biểu mẫu (ví dụ: thời khóa biểu hoặc bảng danh sách), định dạng phông chữ và căn lề bảng."
+                      },
+                      {
+                        label: "Chèn hình ảnh vào văn bản (có mẫu)",
+                        prompt: "Soạn bài thực hành soạn thảo văn bản Word yêu cầu gõ nội dung, chèn hình ảnh minh họa, chỉnh kích thước và kiểu bố trí Wrap Text (Square/Tight) kèm hình vẽ mẫu trực quan."
+                      }
+                    ].map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => setCustomPrompt(preset.prompt)}
+                        className="text-[11px] font-medium px-2.5 py-1 rounded-md border border-emerald-200 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-100 transition-colors"
+                      >
+                        + {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="flex justify-end">
@@ -484,10 +526,25 @@ export default function QuestionEditModal({
                   {/* Applied Preview */}
                   {questionType === "applied" && (
                     <div className="text-sm space-y-2">
-                      <p className="font-semibold text-gray-900">
+                      <p className="font-semibold text-gray-900 whitespace-pre-line">
                         <span className="text-blue-900 font-bold">Câu {aiPreviewData.id}: </span>
                         {aiPreviewData.question}
                       </p>
+                      {aiPreviewData.practiceTable && (
+                        <div className="bg-white p-2 rounded border border-gray-200">
+                          <PracticeTableView table={aiPreviewData.practiceTable} compact={true} />
+                        </div>
+                      )}
+                      {aiPreviewData.figureSvg && (
+                        <div className="bg-white p-2 rounded border border-gray-200 max-w-sm mx-auto">
+                          <MathFigureDisplay
+                            svg={aiPreviewData.figureSvg}
+                            description={aiPreviewData.figureDescription}
+                            questionId={aiPreviewData.id}
+                            compact={true}
+                          />
+                        </div>
+                      )}
                       <div className="bg-white p-2.5 rounded border border-gray-200 text-xs space-y-1">
                         <span className="font-bold text-blue-900 block">Hướng dẫn giải:</span>
                         <p className="text-gray-700 whitespace-pre-line">{aiPreviewData.answer}</p>

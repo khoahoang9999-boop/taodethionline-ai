@@ -22,9 +22,11 @@ import {
 import { saveAs } from "file-saver";
 import { parseAppliedQuestion, formatAnswerLines } from "./formatter";
 import { getMathStandardObjectives, enrichSpecificationItem } from "../data/mathObjectives";
-import { formatPeriodDisplayLower, syncSpecificationWithMatrix } from "../data/textbooks";
+import { formatPeriodDisplayLower, syncSpecificationWithMatrix, isTinHoc6GiuaKy1 } from "../data/textbooks";
 import { svgToPngBuffer } from "./math-figures";
 import { normalizeMatrixPercentages, partitionFinalExamHalves } from "./matrixUtils";
+import { buildShortExamDocxName } from "./export-naming";
+import { getDefaultExamDateLocation } from "./dateLocationUtils";
 
 interface MatrixRow {
   topic: string;
@@ -115,17 +117,28 @@ interface ShortAnswerQuestion {
   imageUrl?: string;
 }
 
+interface PracticeTable {
+  type?: "spreadsheet" | "document";
+  title?: string;
+  headers: string[];
+  rows: string[][];
+  caption?: string;
+}
+
 interface Applied {
   id: number;
   question: string;
   answer: string;
   pointsBreakdown: Breakdown[];
+  practiceTable?: PracticeTable | null;
   hasFigure?: boolean;
   figureSvg?: string;
   figureTikz?: string;
   figurePython?: string;
   figureDescription?: string;
   figureImageBuffer?: Uint8Array | null;
+  figureWidth?: number;
+  figureHeight?: number;
   imageUrl?: string;
 }
 
@@ -210,6 +223,353 @@ function formatDocxCount(val?: number | string | null): string {
   return num > 0 ? String(num) : "";
 }
 
+function getExcelColLetterDocx(idx: number): string {
+  let n = idx;
+  let result = "";
+  while (n >= 0) {
+    result = String.fromCharCode(65 + (n % 26)) + result;
+    n = Math.floor(n / 26) - 1;
+  }
+  return result;
+}
+
+function buildPracticeTableDocxElements(table: PracticeTable): (Paragraph | Table)[] {
+  if (!table || (!Array.isArray(table.headers) && !Array.isArray(table.rows))) {
+    return [];
+  }
+
+  const headers = Array.isArray(table.headers) ? table.headers : [];
+  const rowsData = Array.isArray(table.rows) ? table.rows : [];
+  const colCount = Math.max(
+    headers.length,
+    ...rowsData.map((r) => (Array.isArray(r) ? r.length : 0)),
+    1
+  );
+  const padRow = (row: string[]) => {
+    const arr = Array.isArray(row) ? [...row] : [];
+    while (arr.length < colCount) arr.push("");
+    return arr.slice(0, colCount);
+  };
+  const isNum = (val: string) => /^[+-]?\d+([.,]\d+)?%?$/.test((val || "").trim());
+
+  const paddedHeaders = headers.length > 0 ? padRow(headers) : [];
+  const isSpreadsheet = table.type !== "document";
+  const hasTitle = Boolean(table.title && table.title.trim());
+  const out: (Paragraph | Table)[] = [];
+
+  const cellMargins = { top: 55, bottom: 55, left: 90, right: 90 };
+
+  if (isSpreadsheet) {
+    const tableRows: TableRow[] = [];
+    const indexColPct = 7;
+    const dataColPct = Math.max(8, Math.floor((100 - indexColPct) / colCount));
+    let currentRowNum = 1;
+
+    // 1. Excel Column Header Row (A, B, C...)
+    tableRows.push(
+      new TableRow({
+        tableHeader: true,
+        children: [
+          new TableCell({
+            width: { size: indexColPct, type: WidthType.PERCENTAGE },
+            verticalAlign: VerticalAlign.CENTER,
+            shading: { fill: "E2E8F0" },
+            margins: cellMargins,
+            children: [new Paragraph({ alignment: AlignmentType.CENTER, children: [] })],
+          }),
+          ...Array.from({ length: colCount }).map((_, cIdx) =>
+            new TableCell({
+              width: { size: dataColPct, type: WidthType.PERCENTAGE },
+              verticalAlign: VerticalAlign.CENTER,
+              shading: { fill: "E2E8F0" },
+              margins: cellMargins,
+              children: [
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  children: [
+                    new TextRun({
+                      text: getExcelColLetterDocx(cIdx),
+                      font: COMMON_FONT,
+                      size: TABLE_SIZE,
+                      bold: true,
+                      color: "334155",
+                    }),
+                  ],
+                  spacing: { before: 20, after: 20 },
+                }),
+              ],
+            })
+          ),
+        ],
+      })
+    );
+
+    // 2. Optional Merged Title Row (Row 1)
+    if (hasTitle) {
+      const rowNum = currentRowNum++;
+      tableRows.push(
+        new TableRow({
+          children: [
+            new TableCell({
+              width: { size: indexColPct, type: WidthType.PERCENTAGE },
+              verticalAlign: VerticalAlign.CENTER,
+              shading: { fill: "E2E8F0" },
+              margins: cellMargins,
+              children: [
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  children: [
+                    new TextRun({ text: String(rowNum), font: COMMON_FONT, size: TABLE_SIZE, bold: true, color: "334155" }),
+                  ],
+                  spacing: { before: 20, after: 20 },
+                }),
+              ],
+            }),
+            new TableCell({
+              columnSpan: colCount,
+              verticalAlign: VerticalAlign.CENTER,
+              shading: { fill: "EFF6FF" },
+              margins: cellMargins,
+              children: [
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  children: [
+                    new TextRun({
+                      text: (table.title || "").trim().toUpperCase(),
+                      font: COMMON_FONT,
+                      size: TABLE_SIZE,
+                      bold: true,
+                      color: "1E3A8A",
+                    }),
+                  ],
+                  spacing: { before: 30, after: 30 },
+                }),
+              ],
+            }),
+          ],
+        })
+      );
+    }
+
+    // 3. Column Headers Row
+    if (paddedHeaders.length > 0) {
+      const rowNum = currentRowNum++;
+      tableRows.push(
+        new TableRow({
+          children: [
+            new TableCell({
+              width: { size: indexColPct, type: WidthType.PERCENTAGE },
+              verticalAlign: VerticalAlign.CENTER,
+              shading: { fill: "E2E8F0" },
+              margins: cellMargins,
+              children: [
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  children: [
+                    new TextRun({ text: String(rowNum), font: COMMON_FONT, size: TABLE_SIZE, bold: true, color: "334155" }),
+                  ],
+                  spacing: { before: 20, after: 20 },
+                }),
+              ],
+            }),
+            ...paddedHeaders.map((h) =>
+              new TableCell({
+                width: { size: dataColPct, type: WidthType.PERCENTAGE },
+                verticalAlign: VerticalAlign.CENTER,
+                shading: { fill: "DCFCE7" },
+                margins: cellMargins,
+                children: [
+                  new Paragraph({
+                    alignment: AlignmentType.CENTER,
+                    children: [
+                      new TextRun({ text: String(h ?? ""), font: COMMON_FONT, size: TABLE_SIZE, bold: true, color: "000000" }),
+                    ],
+                    spacing: { before: 25, after: 25 },
+                  }),
+                ],
+              })
+            ),
+          ],
+        })
+      );
+    }
+
+    // 4. Data Rows
+    rowsData.forEach((row) => {
+      const rowNum = currentRowNum++;
+      const cells = padRow(row);
+      tableRows.push(
+        new TableRow({
+          children: [
+            new TableCell({
+              width: { size: indexColPct, type: WidthType.PERCENTAGE },
+              verticalAlign: VerticalAlign.CENTER,
+              shading: { fill: "E2E8F0" },
+              margins: cellMargins,
+              children: [
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  children: [
+                    new TextRun({ text: String(rowNum), font: COMMON_FONT, size: TABLE_SIZE, bold: true, color: "334155" }),
+                  ],
+                  spacing: { before: 20, after: 20 },
+                }),
+              ],
+            }),
+            ...cells.map((cellVal, cIdx) => {
+              const trimmed = String(cellVal ?? "").trim();
+              const isPlaceholder = trimmed === "?" || trimmed === "??";
+              const isSttCol = cIdx === 0 && isNum(trimmed);
+              const align = isPlaceholder || isSttCol
+                ? AlignmentType.CENTER
+                : isNum(trimmed)
+                  ? AlignmentType.RIGHT
+                  : AlignmentType.LEFT;
+              return new TableCell({
+                width: { size: dataColPct, type: WidthType.PERCENTAGE },
+                verticalAlign: VerticalAlign.CENTER,
+                shading: isPlaceholder ? { fill: "FEF3C7" } : undefined,
+                margins: cellMargins,
+                children: [
+                  new Paragraph({
+                    alignment: align,
+                    children: [
+                      new TextRun({
+                        text: trimmed,
+                        font: COMMON_FONT,
+                        size: TABLE_SIZE,
+                        bold: isPlaceholder,
+                        color: isPlaceholder ? "1D4ED8" : "000000",
+                      }),
+                    ],
+                    spacing: { before: 25, after: 25 },
+                  }),
+                ],
+              });
+            }),
+          ],
+        })
+      );
+    });
+
+    out.push(
+      new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        borders: DEFAULT_BORDERS,
+        rows: tableRows,
+      })
+    );
+  } else {
+    // Classic Word Document Table ("document")
+    if (hasTitle) {
+      out.push(
+        new Paragraph({
+          alignment: AlignmentType.CENTER,
+          keepNext: true,
+          children: [
+            new TextRun({
+              text: (table.title || "").trim().toUpperCase(),
+              font: COMMON_FONT,
+              size: BASE_SIZE,
+              bold: true,
+              color: "000000",
+            }),
+          ],
+          spacing: { before: 60, after: 40 },
+        })
+      );
+    }
+
+    const colPct = Math.max(10, Math.floor(100 / colCount));
+    const tableRows: TableRow[] = [];
+
+    if (paddedHeaders.length > 0) {
+      tableRows.push(
+        new TableRow({
+          tableHeader: true,
+          children: paddedHeaders.map((h) =>
+            new TableCell({
+              width: { size: colPct, type: WidthType.PERCENTAGE },
+              verticalAlign: VerticalAlign.CENTER,
+              shading: { fill: "F1F5F9" },
+              margins: cellMargins,
+              children: [
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  children: [
+                    new TextRun({ text: String(h ?? ""), font: COMMON_FONT, size: TABLE_SIZE, bold: true, color: "000000" }),
+                  ],
+                  spacing: { before: 25, after: 25 },
+                }),
+              ],
+            })
+          ),
+        })
+      );
+    }
+
+    rowsData.forEach((row) => {
+      const cells = padRow(row);
+      tableRows.push(
+        new TableRow({
+          children: cells.map((cellVal, cIdx) => {
+            const trimmed = String(cellVal ?? "").trim();
+            const align = cIdx === 0 && isNum(trimmed)
+              ? AlignmentType.CENTER
+              : isNum(trimmed)
+                ? AlignmentType.RIGHT
+                : AlignmentType.LEFT;
+            return new TableCell({
+              width: { size: colPct, type: WidthType.PERCENTAGE },
+              verticalAlign: VerticalAlign.CENTER,
+              margins: cellMargins,
+              children: [
+                new Paragraph({
+                  alignment: align,
+                  children: [
+                    new TextRun({ text: trimmed, font: COMMON_FONT, size: TABLE_SIZE, color: "000000" }),
+                  ],
+                  spacing: { before: 25, after: 25 },
+                }),
+              ],
+            });
+          }),
+        })
+      );
+    });
+
+    out.push(
+      new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        borders: DEFAULT_BORDERS,
+        rows: tableRows,
+      })
+    );
+  }
+
+  if (table.caption && table.caption.trim()) {
+    out.push(
+      new Paragraph({
+        alignment: AlignmentType.CENTER,
+        children: [
+          new TextRun({
+            text: `(${table.caption.trim()})`,
+            font: COMMON_FONT,
+            size: TABLE_SIZE,
+            italics: true,
+            color: "475569",
+          }),
+        ],
+        spacing: { before: 40, after: 80 },
+      })
+    );
+  } else {
+    out.push(new Paragraph({ spacing: { before: 20, after: 60 }, children: [] }));
+  }
+
+  return out;
+}
+
 async function getImageDimensions(dataUrl: string): Promise<{ width: number; height: number }> {
   return new Promise((resolve) => {
     const img = new Image();
@@ -243,7 +603,7 @@ function createSignatureBlockDocx(data: any): (Paragraph | Table)[] {
 
   if (activeRoles.length === 0) return [];
 
-  const dateLocation = data.examDateLocation?.trim() || "Hàm Yên, ngày 10 tháng 02 năm 2026";
+  const dateLocation = data.examDateLocation?.trim() || getDefaultExamDateLocation();
 
   const datePara = new Paragraph({
     alignment: AlignmentType.RIGHT,
@@ -840,7 +1200,11 @@ function deeplySanitizeData(obj: any): any {
   return obj;
 }
 
-export async function generateDocx(data: TestData, specificVariantCode?: string) {
+export async function buildExamDocxBlob(
+  data: TestData,
+  specificVariantCode?: string,
+  suffix?: string
+): Promise<{ blob: Blob; filename: string }> {
   // Sanitize data specifically for MathType LaTeX conversion before generating Docx
   data = deeplySanitizeData(data);
   const sections = [];
@@ -860,8 +1224,17 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
   if (data.matrix && data.matrix.length > 0) {
     // Matrix calculation and grouping
     const isFinalExam = (data.period || "").toLowerCase().includes("cuối");
-    data.matrix = normalizeMatrixPercentages(data.matrix, isFinalExam);
-    const { firstHalfIndices, secondHalfIndices } = partitionFinalExamHalves(data.matrix, isFinalExam);
+    data.matrix = normalizeMatrixPercentages(data.matrix, isFinalExam, {
+      subject: data.subject,
+      grade: String(data.grade || ""),
+      period: data.period,
+      isTin6GK1: isTinHoc6GiuaKy1(data.subject, String(data.grade || ""), data.period),
+    });
+    const { firstHalfIndices, secondHalfIndices } = partitionFinalExamHalves(data.matrix, isFinalExam, {
+      subject: data.subject,
+      grade: String(data.grade || ""),
+      period: data.period,
+    });
 
     const totalPeriods = data.matrix.reduce((sum, r) => sum + (Number(r.periods) || 0), 0) || 15;
     const firstHalfPeriods = firstHalfIndices.length > 0
@@ -1685,7 +2058,8 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
 
   // Helper function to build Exam Paper Section for a variant
   function buildExamPaperSection(variant: ExamVariant): any {
-    const mcqQuestions = (variant.mcq || []).flatMap((q) => {
+    const mcqQuestions = (variant.mcq || []).flatMap((q, mcqIdx) => {
+      const displayNum = mcqIdx + 1;
       const options = q.options || [];
       const hasFigure = !!(q.figureImageBuffer || q.figureSvg || q.imageUrl);
       
@@ -1809,7 +2183,7 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
           new Paragraph({
             alignment: AlignmentType.JUSTIFIED,
             children: [
-              new TextRun({ text: `Câu ${q.id}. `, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "0000FF" }),
+              new TextRun({ text: `Câu ${displayNum}. `, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "0000FF" }),
               new TextRun({ text: q.question, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "000000" }),
             ],
             spacing: PARAGRAPH_SPACING,
@@ -1850,7 +2224,7 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
         new Paragraph({
           alignment: AlignmentType.JUSTIFIED,
           children: [
-            new TextRun({ text: `Câu ${q.id}. `, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "0000FF" }),
+            new TextRun({ text: `Câu ${displayNum}. `, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "0000FF" }),
             new TextRun({ text: q.question, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "000000" }),
           ],
           spacing: PARAGRAPH_SPACING,
@@ -1863,7 +2237,8 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
       ];
     });
 
-    const tfQuestions = (variant.tf || []).flatMap((q) => {
+    const tfQuestions = (variant.tf || []).flatMap((q, tfIdx) => {
+      const displayNum = tfIdx + 1;
       const rows = [
         new TableRow({
           children: [
@@ -1968,7 +2343,7 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
         new Paragraph({
           alignment: AlignmentType.JUSTIFIED,
           children: [
-            new TextRun({ text: `Câu ${q.id}. `, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "0000FF" }),
+            new TextRun({ text: `Câu ${displayNum}. `, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "0000FF" }),
             new TextRun({ text: q.question, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "000000" }),
           ],
           spacing: PARAGRAPH_SPACING,
@@ -1982,16 +2357,18 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
       ];
     });
 
-    const appliedQuestions = (variant.applied || []).flatMap((q) => {
+    const appliedQuestions = (variant.applied || []).flatMap((q, appliedIdx) => {
+      const displayNum = appliedIdx + 1;
       const parsed = parseAppliedQuestion(q.question);
-      const paragraphs: Paragraph[] = [];
+      const paragraphs: (Paragraph | Table)[] = [];
+      const hasVisualOrTable = Boolean(q.practiceTable || q.figureImageBuffer);
 
       paragraphs.push(
         new Paragraph({
           alignment: AlignmentType.JUSTIFIED,
-          keepNext: parsed.subLines.length > 0,
+          keepNext: parsed.subLines.length > 0 || hasVisualOrTable,
           children: [
-            new TextRun({ text: `Câu ${q.id} `, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "0000FF" }),
+            new TextRun({ text: `Câu ${displayNum} `, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "0000FF" }),
             new TextRun({ text: `(1,0 điểm): `, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "000000" }),
             new TextRun({
               text: parsed.firstLine.replace(/\*\*/g, ""),
@@ -2002,9 +2379,14 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
               color: "000000",
             }),
           ],
-          spacing: { before: 100, after: (parsed.subLines.length > 0 || q.figureImageBuffer) ? 40 : 140, line: 276 },
+          spacing: { before: 100, after: (parsed.subLines.length > 0 || hasVisualOrTable) ? 50 : 140, line: 276 },
         })
       );
+
+      // Render native editable Excel/Word practiceTable if present
+      if (q.practiceTable) {
+        paragraphs.push(...buildPracticeTableDocxElements(q.practiceTable));
+      }
 
       // Render image/figure if attached to applied question
       if (q.figureImageBuffer) {
@@ -2014,7 +2396,7 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
             children: [
               new ImageRun({
                 data: q.figureImageBuffer,
-                transformation: { width: 260, height: 160 },
+                transformation: { width: q.figureWidth || 260, height: q.figureHeight || 160 },
                 type: "png",
               } as any),
             ],
@@ -2075,12 +2457,13 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
 
     const isMath = data.subject?.toLowerCase().trim().includes("toán") || data.subject === "Toán" || (variant.shortAnswer && variant.shortAnswer.length > 0);
 
-    const shortAnswerQuestions = (variant.shortAnswer || []).flatMap((q) => {
+    const shortAnswerQuestions = (variant.shortAnswer || []).flatMap((q, saIdx) => {
+      const displayNum = saIdx + 1;
       return [
         new Paragraph({
           alignment: AlignmentType.JUSTIFIED,
           children: [
-            new TextRun({ text: `Câu ${q.id}. `, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "0000FF" }),
+            new TextRun({ text: `Câu ${displayNum}. `, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "0000FF" }),
             new TextRun({ text: q.question, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "000000" }),
           ],
           spacing: { before: 80, after: 40, line: 276 },
@@ -2110,19 +2493,19 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
       createOfficialHeaderTable(
         data,
         variant.title || data.title,
-        `Môn: ${data.subject || "Tin học"} ${data.grade || "9"} - Mã đề: ${variant.code || "101"}`,
+        `Môn: ${data.subject || "Tin học"} ${data.grade || "9"} - Mã đề: ${variant.code || "001"}`,
         "Đề chính thức"
       ),
       new Paragraph({ spacing: { after: 200 }, children: [] }),
       createText("A. TRẮC NGHIỆM KHÁCH QUAN (7,0 điểm)", true),
       new Paragraph({ spacing: { after: 100 }, children: [] }),
       createText("Phần 1. Trắc nghiệm nhiều lựa chọn (3,0 điểm)", true),
-      createText(`Thí sinh trả lời từ câu 1 đến câu ${variant.mcq?.[variant.mcq.length - 1]?.id || 12}. Mỗi câu hỏi thí sinh chỉ chọn một phương án trả lời đúng nhất.`, false, true),
+      createText(`Thí sinh trả lời từ câu 1 đến câu ${variant.mcq?.length || 12}. Mỗi câu hỏi thí sinh chỉ chọn một phương án trả lời đúng nhất.`, false, true),
       new Paragraph({ spacing: { after: 140 }, children: [] }),
       ...mcqQuestions,
       new Paragraph({ spacing: { after: 240 }, children: [] }),
       createText(`Phần 2. Trắc nghiệm đúng - sai (${(isMath && shortAnswerQuestions.length > 0) ? "2,0 điểm" : "4,0 điểm"})`, true),
-      createText(`Thí sinh trả lời từ câu ${variant.tf?.[0]?.id || 13} đến câu ${variant.tf?.[variant.tf.length - 1]?.id || (isMath && shortAnswerQuestions.length > 0 ? "14" : "16")}. Trong mỗi ý a), b), c), d) ở mỗi câu, thí sinh chọn đúng hoặc sai.`, false, true),
+      createText(`Thí sinh trả lời từ câu 1 đến câu ${variant.tf?.length || (isMath && shortAnswerQuestions.length > 0 ? 2 : 4)}. Trong mỗi ý a), b), c), d) ở mỗi câu, thí sinh chọn đúng hoặc sai.`, false, true),
       new Paragraph({ spacing: { after: 140 }, children: [] }),
       ...tfQuestions,
       new Paragraph({ spacing: { after: 240 }, children: [] }),
@@ -2131,7 +2514,7 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
     if (isMath && shortAnswerQuestions.length > 0) {
       examChildren.push(
         createText("Phần 3. Trắc nghiệm trả lời ngắn (2,0 điểm)", true),
-        createText(`Thí sinh trả lời từ câu ${variant.shortAnswer?.[0]?.id || 15} đến câu ${variant.shortAnswer?.[variant.shortAnswer.length - 1]?.id || 18}. Ghi kết quả hoặc đáp số vào phần trả lời tương ứng.`, false, true),
+        createText(`Thí sinh trả lời từ câu 1 đến câu ${variant.shortAnswer?.length || 4}. Ghi kết quả hoặc đáp số vào phần trả lời tương ứng.`, false, true),
         new Paragraph({ spacing: { after: 140 }, children: [] }),
         ...shortAnswerQuestions,
         new Paragraph({ spacing: { after: 240 }, children: [] })
@@ -2140,7 +2523,7 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
 
     examChildren.push(
       createText(`B. ${isPractice ? "CÂU THỰC HÀNH TRÊN MÁY TÍNH" : "TỰ LUẬN"} (3,0 điểm)`, true),
-      createText(`Thí sinh trả lời các câu hỏi từ câu ${variant.applied?.[0]?.id || (isMath && shortAnswerQuestions.length > 0 ? 19 : 17)} đến câu ${variant.applied?.[variant.applied.length - 1]?.id || (isMath && shortAnswerQuestions.length > 0 ? 21 : 19)}:`, false, true),
+      createText(`Thí sinh trả lời các câu hỏi từ câu 1 đến câu ${variant.applied?.length || 3}:`, false, true),
       new Paragraph({ spacing: { after: 140 }, children: [] }),
       ...appliedQuestions
     );
@@ -2167,14 +2550,14 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
   }
 
   // Helper function to build Answer Key Section for a variant
-  function buildAnswerKeySection(variant: ExamVariant): any {
+  function buildAnswerKeySection(variant: ExamVariant, includeSignature: boolean = false): any {
     const isMath = data.subject?.toLowerCase().trim().includes("toán") || data.subject === "Toán" || (variant.shortAnswer && variant.shortAnswer.length > 0);
 
     const answerKeyChildren: any[] = [
       new Paragraph({
         alignment: AlignmentType.CENTER,
         children: [
-          new TextRun({ text: `ĐÁP ÁN VÀ HƯỚNG DẪN CHẤM - MÃ ĐỀ ${variant.code || "101"}`, font: COMMON_FONT, size: TITLE_SIZE, bold: true })
+          new TextRun({ text: `ĐÁP ÁN VÀ HƯỚNG DẪN CHẤM - MÃ ĐỀ ${variant.code || "001"}`, font: COMMON_FONT, size: TITLE_SIZE, bold: true })
         ],
         spacing: { after: 200 }
       }),
@@ -2187,13 +2570,13 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
         borders: DEFAULT_BORDERS,
         rows: [
           new TableRow({
-            children: (variant.mcq || []).slice(0, 6).map(q => createCell(`Câu ${q.id}`, 1, 1, true))
+            children: (variant.mcq || []).slice(0, 6).map((_, idx) => createCell(`Câu ${idx + 1}`, 1, 1, true))
           }),
           new TableRow({
             children: (variant.mcq || []).slice(0, 6).map(q => createCell(q.correctAnswer, 1, 1, true))
           }),
           new TableRow({
-            children: (variant.mcq || []).slice(6, 12).map(q => createCell(`Câu ${q.id}`, 1, 1, true))
+            children: (variant.mcq || []).slice(6, 12).map((_, idx) => createCell(`Câu ${idx + 7}`, 1, 1, true))
           }),
           new TableRow({
             children: (variant.mcq || []).slice(6, 12).map(q => createCell(q.correctAnswer, 1, 1, true))
@@ -2219,10 +2602,10 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
               createCell("Hướng dẫn / Giải thích", 1, 1, true)
             ]
           }),
-          ...(variant.tf || []).flatMap(q => {
+          ...(variant.tf || []).flatMap((q, tfIdx) => {
              return (q.statements || []).map((st, sIdx) => new TableRow({
                 children: [
-                   ...(sIdx === 0 ? [createCell(`Câu ${q.id}`, 1, 4, true)] : []),
+                   ...(sIdx === 0 ? [createCell(`Câu ${tfIdx + 1}`, 1, 4, true)] : []),
                    createCell(st.id + ")", 1, 1, true),
                    createCell(st.isTrue ? "Đ" : "S", 1, 1, true),
                    createCell(st.text, 1, 1, false, AlignmentType.LEFT)
@@ -2250,9 +2633,9 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
                 createCell("Hướng dẫn giải / Giải thích", 1, 1, true)
               ]
             }),
-            ...variant.shortAnswer.map(q => new TableRow({
+            ...variant.shortAnswer.map((q, saIdx) => new TableRow({
               children: [
-                createCell(`Câu ${q.id}`, 1, 1, true),
+                createCell(`Câu ${saIdx + 1}`, 1, 1, true),
                 createCell(q.answer || "", 1, 1, true),
                 createCell(q.unit || "", 1, 1, false),
                 createCell(q.explanation || "", 1, 1, false, AlignmentType.LEFT)
@@ -2281,11 +2664,11 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
               createCell("Điểm", 1, 1, true)
             ]
           }),
-          ...(variant.applied || []).flatMap(q => {
+          ...(variant.applied || []).flatMap((q, appliedIdx) => {
              const rows = [
                new TableRow({
                  children: [
-                    createCell(`Câu ${q.id}`, 1, 1 + (q.pointsBreakdown?.length || 0), true),
+                    createCell(`Câu ${appliedIdx + 1}`, 1, 1 + (q.pointsBreakdown?.length || 0), true),
                     createAnswerCell(q.answer, 1, 1),
                     createCell("1,00", 1, 1, true)
                  ]
@@ -2307,7 +2690,9 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
       })
     );
 
-    answerKeyChildren.push(...createSignatureBlockDocx(data));
+    if (includeSignature) {
+      answerKeyChildren.push(...createSignatureBlockDocx(data));
+    }
 
     return {
       properties: {
@@ -2336,7 +2721,7 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
   } else if (data.mcq && data.mcq.length > 0) {
     variantsToExport = [
       {
-        code: data.code || "101",
+        code: data.code || "001",
         title: data.title,
         mcq: data.mcq || [],
         tf: data.tf || [],
@@ -2372,7 +2757,20 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
           }
         } else if (q.figureSvg) {
           try {
-            q.figureImageBuffer = await svgToPngBuffer(q.figureSvg, 260, 160);
+            const vbMatch = q.figureSvg.match(/viewBox=["'][\d.\-]+\s+[\d.\-]+\s+([\d.]+)\s+([\d.]+)["']/i);
+            let targetW = 260;
+            let targetH = 160;
+            if (vbMatch) {
+              const vbW = parseFloat(vbMatch[1]);
+              const vbH = parseFloat(vbMatch[2]);
+              if (vbW > 300 && vbH > 0) {
+                targetW = 340;
+                targetH = Math.max(140, Math.min(240, Math.round((340 * vbH) / vbW)));
+              }
+            }
+            q.figureImageBuffer = await svgToPngBuffer(q.figureSvg, targetW, targetH);
+            (q as any).figureWidth = targetW;
+            (q as any).figureHeight = targetH;
           } catch (err) {
             console.warn("Could not convert SVG to PNG for question", q.id, err);
           }
@@ -2381,36 +2779,32 @@ export async function generateDocx(data: TestData, specificVariantCode?: string)
     }
   }
 
-  for (const v of variantsToExport) {
+  const signatureVariantIdx = variantsToExport.length >= 2 ? 1 : 0;
+  variantsToExport.forEach((v, idx) => {
     sections.push(buildExamPaperSection(v));
-    sections.push(buildAnswerKeySection(v));
-  }
+    sections.push(buildAnswerKeySection(v, idx === signatureVariantIdx));
+  });
 
   const doc = new Document({
     sections
   });
 
   const blob = await Packer.toBlob(doc);
-  
-  // Normalize subject, school, period for safe and clear filename
-  const sanitizeName = (str: string) => {
-    if (!str) return "";
-    return str
-      .normalize("NFD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .replace(/đ/g, "d")
-      .replace(/Đ/g, "D")
-      .replace(/[^a-zA-Z0-9]/g, "_")
-      .replace(/_+/g, "_")
-      .replace(/^_|_$/g, "");
-  };
+  const filename = buildShortExamDocxName(
+    {
+      subject: data.subject || "Tin học",
+      grade: data.grade || "8",
+      period: data.period || "Cuối học kỳ I",
+      schoolYear: data.schoolYear || "2026-2027",
+    },
+    specificVariantCode,
+    suffix
+  );
 
-  const cleanSubject = sanitizeName(data.subject || "Tin_hoc");
-  const cleanSchool = sanitizeName(data.schoolName || "THCS");
-  const cleanPeriod = sanitizeName(data.period || "Kiem_tra");
-  const cleanGrade = data.grade || "8";
-  const codeSuffix = specificVariantCode ? `_MaDe_${specificVariantCode}` : (variantsToExport.length > 1 ? `_${variantsToExport.length}_MaDe` : "_MaDe_101");
-  
-  saveAs(blob, `Ho_So_Khao_Thi_${cleanSubject}_${cleanGrade}_${cleanPeriod}${codeSuffix}_${cleanSchool}.docx`);
+  return { blob, filename };
 }
 
+export async function generateDocx(data: TestData, specificVariantCode?: string) {
+  const { blob, filename } = await buildExamDocxBlob(data, specificVariantCode);
+  saveAs(blob, filename);
+}

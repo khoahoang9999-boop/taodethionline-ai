@@ -20,14 +20,19 @@ import {
   Plus,
   X,
   KeyRound,
-  FolderArchive
+  FolderArchive,
+  BookOpen,
+  Download,
+  Calendar
 } from "lucide-react";
 import MatrixView from "./MatrixView";
 import SpecificationView from "./SpecificationView";
 import ExamPaperView from "./ExamPaperView";
 import AnswerKeyView from "./AnswerKeyView";
+import StudyGuidePreviewPaper from "./StudyGuidePreviewPaper";
 import { ScopeConfigData } from "./ScopeConfigModal";
 import { isAccountLicensed, formatDateVN } from "../lib/client-auth";
+import { parseExamDateLocation, buildExamDateLocation, getTodayIsoDate } from "../lib/dateLocationUtils";
 
 interface ExamWorkspaceProps {
   generationStep?: number;
@@ -41,6 +46,7 @@ interface ExamWorkspaceProps {
   examFormat: string;
   scopeConfig: ScopeConfigData;
   examDateLocation?: string;
+  setExamDateLocation?: (val: string) => void;
   bghName?: string;
   bghSignature?: string | null;
   teacherHeadName?: string;
@@ -59,8 +65,8 @@ interface ExamWorkspaceProps {
   handleAddVariantCode: () => void;
   activeVariantCode: string;
   setActiveVariantCode: (code: string) => void;
-  activeTab: "all" | "matrix" | "spec" | "exam" | "answers";
-  setActiveTab: (tab: "all" | "matrix" | "spec" | "exam" | "answers") => void;
+  activeTab: "all" | "matrix" | "spec" | "exam" | "answers" | "study-guide";
+  setActiveTab: (tab: "all" | "matrix" | "spec" | "exam" | "answers" | "study-guide") => void;
   testData: any;
   isLoading: boolean;
   loadingMessage?: string;
@@ -84,6 +90,11 @@ interface ExamWorkspaceProps {
   onSwitchToStudyGuideTab?: () => void;
   onGenerateStudyGuide?: () => void;
   isGeneratingStudyGuide?: boolean;
+  studyGuideData?: any;
+  onDownloadStudyGuide?: () => void;
+  onDownloadBundleZip?: () => void;
+  isExportingZip?: boolean;
+  onSaveStudyGuide?: (guideData: any) => void;
   onSaveExamRecord?: () => void;
   onOpenStorageModal?: () => void;
 }
@@ -102,6 +113,7 @@ export default function ExamWorkspace({
   currentUser,
   onOpenLoginModal,
   examDateLocation,
+  setExamDateLocation,
   bghName,
   bghSignature,
   teacherHeadName,
@@ -143,6 +155,11 @@ export default function ExamWorkspace({
   onSwitchToStudyGuideTab,
   onGenerateStudyGuide,
   isGeneratingStudyGuide = false,
+  studyGuideData,
+  onDownloadStudyGuide,
+  onDownloadBundleZip,
+  isExportingZip = false,
+  onSaveStudyGuide,
   onSaveExamRecord,
   onOpenStorageModal,
 }: ExamWorkspaceProps) {
@@ -206,6 +223,13 @@ export default function ExamWorkspace({
 
   const currentVariant = testData?.examVariants?.find((v: any) => v.code === activeVariantCode) || testData?.examVariants?.[0] || testData;
   const isCurrentVariantGenerated = Boolean(testData?.examVariants?.some((v: any) => v.code === activeVariantCode && (v.mcq?.length > 0 || v.applied?.length > 0)));
+  const generatedVariantsList = (testData?.examVariants || []).filter(
+    (v: any) => (v.mcq && v.mcq.length > 0) || (v.applied && v.applied.length > 0)
+  );
+  const signatureVariantCode =
+    generatedVariantsList.length >= 2
+      ? generatedVariantsList[1].code
+      : generatedVariantsList[0]?.code || variantCodes[0] || activeVariantCode;
 
   return (
     <div className="flex flex-1 overflow-hidden flex-col w-full">
@@ -239,7 +263,20 @@ export default function ExamWorkspace({
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          {testData && !isLoading && (
+            <button
+              type="button"
+              onClick={onGenerate}
+              disabled={isLoading || isSequentialGenerating}
+              className="inline-flex items-center gap-1.5 px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-lg shadow-sm transition-colors cursor-pointer disabled:opacity-50"
+              title={`Khởi tạo đề kiểm tra mới cho cấu hình ${subject} ${grade} (${period})`}
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Tạo đề mới</span>
+            </button>
+          )}
+
           {testData && onSaveExamRecord && (
             <button
               type="button"
@@ -458,22 +495,56 @@ export default function ExamWorkspace({
                   </button>
                 </li>
 
-                {onSwitchToStudyGuideTab && (
-                  <li>
-                    <button
-                      onClick={onSwitchToStudyGuideTab}
-                      className="w-full flex items-center justify-between p-2 rounded-md transition-colors text-left cursor-pointer text-slate-700 hover:bg-emerald-50 hover:text-emerald-900 border border-dashed border-emerald-300 bg-emerald-50/30"
-                    >
-                      <span className="flex items-center gap-2 text-[13px] min-w-0 font-semibold text-emerald-800">
-                        <Sparkles className="w-4 h-4 text-emerald-600 shrink-0" />
-                        <span className="truncate">5. Đề cương ôn tập (Bước 4)</span>
+                <li>
+                  <button
+                    onClick={() => {
+                      if (studyGuideData || isGeneratingStudyGuide) {
+                        setActiveTab("study-guide");
+                      } else if (onGenerateStudyGuide) {
+                        onGenerateStudyGuide();
+                      } else if (onSwitchToStudyGuideTab) {
+                        onSwitchToStudyGuideTab();
+                      }
+                    }}
+                    className={`w-full flex items-center justify-between p-2 rounded-md transition-colors text-left cursor-pointer ${
+                      activeTab === "study-guide"
+                        ? "bg-emerald-600 text-white font-semibold shadow-xs"
+                        : studyGuideData
+                        ? "text-emerald-900 bg-emerald-50/60 hover:bg-emerald-100/80 border border-emerald-200 font-semibold"
+                        : "text-slate-700 hover:bg-emerald-50 hover:text-emerald-900 border border-dashed border-emerald-300 bg-emerald-50/30"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 text-[13px] min-w-0 font-semibold">
+                      {isGeneratingStudyGuide ? (
+                        <Loader2 className={`w-4 h-4 animate-spin shrink-0 ${activeTab === "study-guide" ? "text-white" : "text-emerald-600"}`} />
+                      ) : studyGuideData ? (
+                        <CheckCircle2 className={`w-4 h-4 shrink-0 ${activeTab === "study-guide" ? "text-emerald-200" : "text-emerald-600 fill-emerald-100"}`} />
+                      ) : (
+                        <BookOpen className="w-4 h-4 text-emerald-600 shrink-0" />
+                      )}
+                      <span className="truncate">
+                        {isGeneratingStudyGuide
+                          ? "5. Đang soạn Đề cương..."
+                          : "5. Đề cương ôn tập"}
                       </span>
+                    </span>
+                    {studyGuideData ? (
+                      <span className={`text-[10px] px-1.5 py-0.2 rounded font-bold shrink-0 flex items-center gap-0.5 ${
+                        activeTab === "study-guide" ? "bg-emerald-700 text-emerald-200" : "bg-emerald-100 text-emerald-800"
+                      }`}>
+                        <Check className="w-3 h-3 stroke-[3]" /> Xem
+                      </span>
+                    ) : isGeneratingStudyGuide ? (
+                      <span className="text-[10px] bg-emerald-100 text-emerald-800 px-1.5 py-0.2 rounded font-bold shrink-0 animate-pulse">
+                        Đang tạo...
+                      </span>
+                    ) : (
                       <span className="text-[10px] bg-emerald-600 text-white px-1.5 py-0.2 rounded font-bold shrink-0">
-                        Mở ngay ➔
+                        Tạo ngay
                       </span>
-                    </button>
-                  </li>
-                )}
+                    )}
+                  </button>
+                </li>
               </ul>
             </div>
 
@@ -844,7 +915,7 @@ export default function ExamWorkspace({
                           type="text"
                           value={rawCodesInput}
                           onChange={(e) => handleApplyRawCodesInput(e.target.value)}
-                          placeholder="VD: 101, 102, 103, 104..."
+                          placeholder="VD: 001, 002, 003, 004..."
                           className="w-full text-xs font-semibold text-blue-900 border border-slate-300 rounded-lg px-3 py-2 bg-white focus:ring-1 focus:ring-blue-500 outline-none"
                         />
                         <p className="text-[10.5px] text-slate-400">Cách nhau bằng dấu phẩy hoặc khoảng trắng.</p>
@@ -885,6 +956,41 @@ export default function ExamWorkspace({
                       </div>
                     )}
                   </div>
+
+                  {/* Quick Exam Creation Date (Ngày ra đề để ký) */}
+                  {setExamDateLocation && (() => {
+                    const parsedDateLoc = parseExamDateLocation(examDateLocation);
+                    return (
+                      <div className="pt-2.5 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-left">
+                        <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                          <Calendar className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                          <span>Ngày ra đề (để ký):</span>
+                        </div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <input
+                            type="date"
+                            value={parsedDateLoc.isoDate}
+                            onChange={(e) =>
+                              setExamDateLocation(buildExamDateLocation(parsedDateLoc.location || "Hàm Yên", e.target.value))
+                            }
+                            className="text-xs font-bold text-slate-800 bg-white border border-blue-300 rounded-lg px-2 py-1 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExamDateLocation(buildExamDateLocation(parsedDateLoc.location || "Hàm Yên", getTodayIsoDate()))
+                            }
+                            className="text-[11px] font-bold text-blue-700 hover:text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md px-2 py-1 cursor-pointer transition-colors"
+                          >
+                            Hôm nay
+                          </button>
+                          <span className="text-[11px] italic text-slate-500">
+                            {examDateLocation}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
 
@@ -996,8 +1102,118 @@ export default function ExamWorkspace({
           {/* Document Display Views (When testData exists) - Expanded to full width */}
           {testData && !isLoading && (
             <div className="w-full space-y-6 pb-16">
-              {/* Top Toolbar for Active Code Selection */}
-              {variantCodes.length > 1 && (
+              {/* Ordered Review Stepper Bar: 1. Xem đề -> 2. Xem đề cương -> OK mới tải */}
+              <div className="bg-white p-2.5 px-3.5 rounded-xl border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab(activeTab === "study-guide" ? "all" : activeTab)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                      activeTab !== "study-guide"
+                        ? "bg-blue-600 text-white shadow-xs"
+                        : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                    }`}
+                  >
+                    <span className={`w-4 h-4 rounded-full text-[10px] flex items-center justify-center font-extrabold ${
+                      activeTab !== "study-guide" ? "bg-white/20 text-white" : "bg-blue-100 text-blue-700"
+                    }`}>1</span>
+                    <span>Xem Đề & Hồ sơ</span>
+                  </button>
+
+                  <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (studyGuideData || isGeneratingStudyGuide) {
+                        setActiveTab("study-guide");
+                      } else if (onGenerateStudyGuide) {
+                        onGenerateStudyGuide();
+                      }
+                    }}
+                    disabled={isGeneratingStudyGuide}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer disabled:opacity-60 ${
+                      activeTab === "study-guide"
+                        ? "bg-emerald-600 text-white shadow-xs"
+                        : studyGuideData
+                        ? "bg-emerald-50 text-emerald-800 border border-emerald-300 hover:bg-emerald-100"
+                        : "bg-slate-100 text-slate-700 hover:bg-emerald-50 hover:text-emerald-800 border border-dashed border-slate-300"
+                    }`}
+                  >
+                    <span className={`w-4 h-4 rounded-full text-[10px] flex items-center justify-center font-extrabold ${
+                      activeTab === "study-guide"
+                        ? "bg-white/20 text-white"
+                        : studyGuideData
+                        ? "bg-emerald-600 text-white"
+                        : "bg-slate-300 text-slate-700"
+                    }`}>2</span>
+                    {isGeneratingStudyGuide ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Đang soạn Đề cương...</span>
+                      </>
+                    ) : studyGuideData ? (
+                      <>
+                        <span>Xem Đề cương</span>
+                        <Check className="w-3.5 h-3.5" />
+                      </>
+                    ) : (
+                      <span>Tạo & Xem Đề cương</span>
+                    )}
+                  </button>
+
+                  {setExamDateLocation && (() => {
+                    const parsedDateLoc = parseExamDateLocation(examDateLocation);
+                    return (
+                      <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 text-xs ml-1">
+                        <Calendar className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                        <span className="font-bold text-slate-700 hidden sm:inline">Ngày ra đề:</span>
+                        <input
+                          type="date"
+                          value={parsedDateLoc.isoDate}
+                          onChange={(e) =>
+                            setExamDateLocation(buildExamDateLocation(parsedDateLoc.location || "Hàm Yên", e.target.value))
+                          }
+                          title="Chọn ngày ra đề để ký trên Ma trận, Đặc tả và Đáp án"
+                          className="text-xs font-bold text-slate-800 bg-white border border-slate-300 rounded px-1.5 py-0.5 focus:outline-none focus:border-blue-500"
+                        />
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                <div className="flex items-center gap-2 text-[11px] text-slate-500">
+                  {activeTab !== "study-guide" ? (
+                    studyGuideData ? (
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab("study-guide")}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors cursor-pointer"
+                      >
+                        <span>Tiếp: Xem Đề cương</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    ) : onGenerateStudyGuide ? (
+                      <button
+                        type="button"
+                        onClick={onGenerateStudyGuide}
+                        disabled={isGeneratingStudyGuide}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                        <span>Tiếp: Tạo Đề cương</span>
+                      </button>
+                    ) : null
+                  ) : studyGuideData ? (
+                    <span className="font-medium text-emerald-700">
+                      Kiểm tra đạt yêu cầu → bấm Tải về; chưa ưng → bấm Soạn lại
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+
+              {/* Top Toolbar for Active Code Selection (only when viewing exam tabs) */}
+              {activeTab !== "study-guide" && variantCodes.length > 1 && (
                 <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-bold text-slate-700">Đang hiển thị:</span>
@@ -1041,6 +1257,21 @@ export default function ExamWorkspace({
                     )}
                   </div>
                 </div>
+              )}
+
+              {/* 5. XEM ĐỀ CƯƠNG ÔN TẬP (INLINE REVIEW BEFORE DOWNLOAD) */}
+              {activeTab === "study-guide" && (
+                <StudyGuidePreviewPaper
+                  studyGuideData={studyGuideData}
+                  isGenerating={isGeneratingStudyGuide}
+                  isExportingZip={isExportingZip}
+                  onBackToExam={() => setActiveTab("all")}
+                  onRegenerateStudyGuide={() => onGenerateStudyGuide && onGenerateStudyGuide()}
+                  onDownloadStudyGuide={() => onDownloadStudyGuide && onDownloadStudyGuide()}
+                  onDownloadBundleZip={() => onDownloadBundleZip && onDownloadBundleZip()}
+                  onSaveStudyGuide={onSaveStudyGuide}
+                  onOpenFullStudyGuideTab={onSwitchToStudyGuideTab}
+                />
               )}
 
               {/* 1. KHUNG MA TRẬN */}
@@ -1202,6 +1433,7 @@ export default function ExamWorkspace({
                         teacherHeadSignature={teacherHeadSignature}
                         creatorName={creatorName}
                         creatorSignature={creatorSignature}
+                        showSignature={activeVariantCode === signatureVariantCode}
                       />
                     </div>
                   )}

@@ -1,7 +1,7 @@
 import React, { useMemo } from "react";
 import { getMathStandardObjectives } from "../data/mathObjectives";
 import { normalizeMatrixPercentages, partitionFinalExamHalves } from "../lib/matrixUtils";
-import { formatPeriodDisplayLower } from "../data/textbooks";
+import { formatPeriodDisplayLower, isTinHoc6GiuaKy1 } from "../data/textbooks";
 
 interface MatrixRow {
   topic: string;
@@ -108,15 +108,20 @@ export default function MatrixView({
   const isFinalExam = (period || "").toLowerCase().includes("cuối");
 
   const matrix = useMemo(() => {
-    return normalizeMatrixPercentages(rawMatrix, isFinalExam);
-  }, [rawMatrix, isFinalExam]);
+    return normalizeMatrixPercentages(rawMatrix, isFinalExam, {
+      subject,
+      grade,
+      period,
+      isTin6GK1: isTinHoc6GiuaKy1(subject, grade, period),
+    });
+  }, [rawMatrix, isFinalExam, subject, grade, period]);
 
   const isMath = subject.toLowerCase().trim().includes("toán") || matrix.some(r => (r.sa_nb || 0) > 0 || (r.sa_th || 0) > 0 || (r.sa_vd || 0) > 0);
 
   // Partition matrix rows into strictly contiguous First Half (30%) and Second Half (70%) for Final exams
   const { firstHalfIndices, secondHalfIndices } = useMemo(
-    () => partitionFinalExamHalves(matrix, isFinalExam),
-    [matrix, isFinalExam]
+    () => partitionFinalExamHalves(matrix, isFinalExam, { subject, grade, period }),
+    [matrix, isFinalExam, subject, grade, period]
   );
 
   // Calculate summary totals

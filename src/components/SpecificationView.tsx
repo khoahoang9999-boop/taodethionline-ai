@@ -1,6 +1,6 @@
 import React from "react";
 import { enrichSpecificationItem } from "../data/mathObjectives";
-import { syncSpecificationWithMatrix } from "../data/textbooks";
+import { syncSpecificationWithMatrix, isTinHoc6GiuaKy1 } from "../data/textbooks";
 import { normalizeMatrixPercentages } from "../lib/matrixUtils";
 
 interface SpecRow {
@@ -62,7 +62,12 @@ export default function SpecificationView({
   const isMath = subject.toLowerCase().includes("toán");
   const subjectDisplay = isMath ? "TOÁN" : subject.toUpperCase();
   const isFinalExam = (period || "").toLowerCase().includes("cuối");
-  const normalizedMatrix = normalizeMatrixPercentages(rawMatrix, isFinalExam);
+  const normalizedMatrix = normalizeMatrixPercentages(rawMatrix, isFinalExam, {
+    subject,
+    grade,
+    period,
+    isTin6GK1: isTinHoc6GiuaKy1(subject, grade, period),
+  });
 
   const specification: SpecRow[] = syncSpecificationWithMatrix(
     rawSpecification,

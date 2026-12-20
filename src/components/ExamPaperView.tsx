@@ -2,6 +2,7 @@ import React from "react";
 import { parseAppliedQuestion } from "../lib/formatter";
 import { Edit3 } from "lucide-react";
 import MathFigureDisplay from "./MathFigureDisplay";
+import PracticeTableView, { PracticeTable } from "./PracticeTableView";
 
 interface MCQ {
   id: number;
@@ -54,6 +55,7 @@ interface Applied {
   question: string;
   answer?: string;
   pointsBreakdown?: { criteria: string; points: string }[];
+  practiceTable?: PracticeTable | null;
   imageUrl?: string;
   hasFigure?: boolean;
   figureSvg?: string;
@@ -103,7 +105,7 @@ export default function ExamPaperView({
   departmentName = "XÃ HÀM YÊN",
   schoolName,
   schoolYear,
-  examCode = "101",
+  examCode = "001",
   mcq = [],
   tf = [],
   shortAnswer = [],
@@ -188,14 +190,15 @@ export default function ExamPaperView({
           </p>
 
           <div className="space-y-4">
-            {mcq.map((q) => {
+            {mcq.map((q, idx) => {
+              const displayNum = idx + 1;
               const hasFigure = !!(q.figureSvg || q.figureTikz || q.figurePython || q.imageUrl);
               const layout = getOptionLayout(q.options);
               return (
                 <div key={q.id} className="group relative p-2 -m-1.5 rounded-lg hover:bg-blue-50/40 transition-colors border border-transparent hover:border-blue-100">
                   <div className="flex items-start justify-between">
                     <p className="leading-relaxed flex-1">
-                      <span className="font-bold text-blue-600">Câu {q.id}. </span>
+                      <span className="font-bold text-blue-600">Câu {displayNum}. </span>
                       <span className="font-bold text-black">{q.question}</span>
                     </p>
                     {onOpenQuestionEditor && (
@@ -203,7 +206,7 @@ export default function ExamPaperView({
                         type="button"
                         onClick={() => onOpenQuestionEditor(q.id, "mcq", q)}
                         className="opacity-0 group-hover:opacity-100 transition-opacity ml-2 shrink-0 text-blue-700 hover:text-blue-900 bg-blue-100/90 hover:bg-blue-200 px-2 py-0.5 rounded text-[11px] font-semibold flex items-center gap-1 shadow-sm"
-                        title={`Soạn lại câu ${q.id}`}
+                        title={`Soạn lại câu ${displayNum}`}
                       >
                         <Edit3 className="w-3 h-3" />
                         Soạn lại
@@ -280,15 +283,17 @@ export default function ExamPaperView({
             <span className="font-normal text-[12px] italic text-gray-700">{tf.length} câu • 1,0 đ/câu</span>
           </div>
           <p className="italic mb-3 text-[13px] text-gray-800">
-            Thí sinh trả lời từ câu {tf[0]?.id || 13} đến câu {tf[tf.length - 1]?.id || (hasShortAnswer ? 14 : 16)}. Trong mỗi ý a), b), c), d) ở mỗi câu, thí sinh chọn đúng hoặc sai.
+            Thí sinh trả lời từ câu 1 đến câu {tf.length || (hasShortAnswer ? 2 : 4)}. Trong mỗi ý a), b), c), d) ở mỗi câu, thí sinh chọn đúng hoặc sai.
           </p>
 
           <div className="space-y-4">
-            {tf.map((q) => (
+            {tf.map((q, idx) => {
+              const displayNum = idx + 1;
+              return (
               <div key={q.id} className="group relative p-1.5 -m-1.5 rounded-lg hover:bg-blue-50/30 transition-colors space-y-1.5">
                 <div className="flex items-start justify-between">
                   <p className="text-[14px] leading-relaxed flex-1">
-                    <span className="font-bold text-blue-600">Câu {q.id}. </span>
+                    <span className="font-bold text-blue-600">Câu {displayNum}. </span>
                     <span className="font-bold text-black">{q.question}</span>
                   </p>
                   {onOpenQuestionEditor && (
@@ -296,7 +301,7 @@ export default function ExamPaperView({
                       type="button"
                       onClick={() => onOpenQuestionEditor(q.id, "tf", q)}
                       className="opacity-0 group-hover:opacity-100 transition-opacity ml-2 shrink-0 text-blue-700 hover:text-blue-900 bg-blue-100/90 hover:bg-blue-200 px-2 py-0.5 rounded text-[11px] font-semibold flex items-center gap-1 shadow-sm"
-                      title={`Soạn lại câu ${q.id}`}
+                      title={`Soạn lại câu ${displayNum}`}
                     >
                       <Edit3 className="w-3 h-3" />
                       Soạn lại
@@ -305,7 +310,7 @@ export default function ExamPaperView({
                 </div>
                 {q.imageUrl ? (
                   <div className="mt-2 mb-2 flex justify-center w-full">
-                    <img src={q.imageUrl} alt={`Hình ảnh câu ${q.id}`} className="max-w-full max-h-[160px] object-contain rounded" />
+                    <img src={q.imageUrl} alt={`Hình ảnh câu ${displayNum}`} className="max-w-full max-h-[160px] object-contain rounded" />
                   </div>
                 ) : (q.figureSvg || q.figureTikz || q.figurePython) ? (
                   <div className="mt-2 mb-2 max-w-sm mx-auto">
@@ -346,7 +351,8 @@ export default function ExamPaperView({
                   </table>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
 
@@ -358,15 +364,17 @@ export default function ExamPaperView({
               <span className="font-normal text-[12px] italic text-gray-700">{shortAnswer.length} câu • 0,5 đ/câu</span>
             </div>
             <p className="italic mb-3 text-[13px] text-gray-800">
-              Thí sinh trả lời từ câu {shortAnswer[0]?.id || 15} đến câu {shortAnswer[shortAnswer.length - 1]?.id || 18}. Ghi kết quả hoặc đáp số vào phần trả lời tương ứng.
+              Thí sinh trả lời từ câu 1 đến câu {shortAnswer.length || 4}. Ghi kết quả hoặc đáp số vào phần trả lời tương ứng.
             </p>
 
             <div className="space-y-4">
-              {shortAnswer.map((q) => (
+              {shortAnswer.map((q, idx) => {
+                const displayNum = idx + 1;
+                return (
                 <div key={q.id} className="group relative p-1.5 -m-1.5 rounded-lg hover:bg-blue-50/30 transition-colors">
                   <div className="flex items-start justify-between">
                     <div className="leading-relaxed flex-1 text-[14px] text-black">
-                      <span className="font-bold text-blue-600">Câu {q.id}. </span>
+                      <span className="font-bold text-blue-600">Câu {displayNum}. </span>
                       <span className="font-bold text-black">{q.question}</span>
                       <div className="mt-2.5 text-[14px] text-black pl-4 space-y-1.5">
                         <div className="flex items-center gap-2 whitespace-nowrap">
@@ -384,7 +392,7 @@ export default function ExamPaperView({
                         type="button"
                         onClick={() => onOpenQuestionEditor(q.id, "shortAnswer", q)}
                         className="opacity-0 group-hover:opacity-100 transition-opacity ml-2 shrink-0 text-blue-700 hover:text-blue-900 bg-blue-100/90 hover:bg-blue-200 px-2 py-0.5 rounded text-[11px] font-semibold flex items-center gap-1 shadow-sm"
-                        title={`Soạn lại câu ${q.id}`}
+                        title={`Soạn lại câu ${displayNum}`}
                       >
                         <Edit3 className="w-3 h-3" />
                         Soạn lại
@@ -393,7 +401,7 @@ export default function ExamPaperView({
                   </div>
                   {q.imageUrl ? (
                     <div className="mt-2 mb-2 flex justify-center w-full">
-                      <img src={q.imageUrl} alt={`Hình ảnh câu ${q.id}`} className="max-w-full max-h-[160px] object-contain rounded" />
+                      <img src={q.imageUrl} alt={`Hình ảnh câu ${displayNum}`} className="max-w-full max-h-[160px] object-contain rounded" />
                     </div>
                   ) : (q.figureSvg || q.figureTikz || q.figurePython) ? (
                     <div className="mt-2 mb-2 max-w-sm mx-auto">
@@ -408,7 +416,8 @@ export default function ExamPaperView({
                     </div>
                   ) : null}
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
@@ -426,11 +435,12 @@ export default function ExamPaperView({
             <span>{applied.length} câu • 1,0 đ/câu</span>
           </div>
           <p className="italic mb-3 text-[13px] text-gray-800">
-            Thí sinh trả lời các câu hỏi từ câu {applied[0]?.id || (hasShortAnswer ? 19 : 17)} đến câu {applied[applied.length - 1]?.id || (hasShortAnswer ? 21 : 19)}:
+            Thí sinh trả lời các câu hỏi từ câu 1 đến câu {applied.length || 3}:
           </p>
 
           <div className="space-y-3">
-            {applied.map((q) => {
+            {applied.map((q, qIdx) => {
+              const displayNum = qIdx + 1;
               const parsed = parseAppliedQuestion(q.question);
 
               return (
@@ -438,12 +448,31 @@ export default function ExamPaperView({
                   <div className="flex items-start justify-between">
                     <div className="leading-relaxed flex-1 text-[14px] text-black">
                       <div>
-                        <span className="font-bold text-blue-600">Câu {q.id} </span>
+                        <span className="font-bold text-blue-600">Câu {displayNum} </span>
                         <span className="font-bold text-black">(1,0 điểm): </span>
                         <span className={parsed.subLines.length > 0 ? "font-bold text-black" : "font-normal text-black"}>
                           {parsed.firstLine}
                         </span>
                       </div>
+                      {q.practiceTable && (
+                        <PracticeTableView table={q.practiceTable} />
+                      )}
+                      {q.imageUrl ? (
+                        <div className="mt-2 mb-2 flex justify-center w-full">
+                          <img src={q.imageUrl} alt={`Hình ảnh câu ${displayNum}`} className="max-w-full max-h-[190px] object-contain rounded" />
+                        </div>
+                      ) : (q.figureSvg || q.figureTikz || q.figurePython) ? (
+                        <div className="mt-2 mb-2 max-w-md mx-auto">
+                          <MathFigureDisplay
+                            svg={q.figureSvg}
+                            tikz={q.figureTikz}
+                            python={q.figurePython}
+                            description={q.figureDescription}
+                            questionId={q.id}
+                            compact={true}
+                          />
+                        </div>
+                      ) : null}
                       {parsed.subLines.map((line, idx) => {
                         const cleanLine = line.replace(/\*\*/g, "");
                         const matchSub = cleanLine.match(/^([a-eA-E][\.\)]|[1-9][0-9]?[\.\)]|Bước\s+[1-9][0-9]?\s*[:\.])\s*(.*)$/i);
@@ -466,29 +495,13 @@ export default function ExamPaperView({
                         type="button"
                         onClick={() => onOpenQuestionEditor(q.id, "applied", q)}
                         className="opacity-0 group-hover:opacity-100 transition-opacity ml-2 shrink-0 text-blue-700 hover:text-blue-900 bg-blue-100/90 hover:bg-blue-200 px-2 py-0.5 rounded text-[11px] font-semibold flex items-center gap-1 shadow-sm"
-                        title={`Soạn lại câu ${q.id}`}
+                        title={`Soạn lại câu ${displayNum}`}
                       >
                         <Edit3 className="w-3 h-3" />
                         Soạn lại
                       </button>
                     )}
                   </div>
-                  {q.imageUrl ? (
-                    <div className="mt-2 mb-2 flex justify-center w-full">
-                      <img src={q.imageUrl} alt={`Hình ảnh câu ${q.id}`} className="max-w-full max-h-[160px] object-contain rounded" />
-                    </div>
-                  ) : (q.figureSvg || q.figureTikz || q.figurePython) ? (
-                    <div className="mt-2 mb-2 max-w-sm mx-auto">
-                      <MathFigureDisplay
-                        svg={q.figureSvg}
-                        tikz={q.figureTikz}
-                        python={q.figurePython}
-                        description={q.figureDescription}
-                        questionId={q.id}
-                        compact={true}
-                      />
-                    </div>
-                  ) : null}
                 </div>
               );
             })}

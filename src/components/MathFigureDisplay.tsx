@@ -3,8 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { Code, Download, Copy, Check, Eye, ChevronDown, ChevronUp } from "lucide-react";
+import { fixDiagramSvg } from "../lib/svgDiagramFixer";
 
 interface MathFigureDisplayProps {
   svg?: string;
@@ -27,7 +28,9 @@ export default function MathFigureDisplay({
   const [copiedType, setCopiedType] = useState<string | null>(null);
   const [isExpanded, setIsExpanded] = useState(true);
 
-  if (!svg && !tikz && !python) return null;
+  const fixedSvg = useMemo(() => (svg ? fixDiagramSvg(svg) : undefined), [svg]);
+
+  if (!fixedSvg && !tikz && !python) return null;
 
   const handleCopy = (text: string, type: string) => {
     navigator.clipboard.writeText(text);
@@ -36,8 +39,8 @@ export default function MathFigureDisplay({
   };
 
   const handleDownloadSvg = () => {
-    if (!svg) return;
-    const blob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
+    if (!fixedSvg) return;
+    const blob = new Blob([fixedSvg], { type: "image/svg+xml;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -107,11 +110,11 @@ export default function MathFigureDisplay({
 
       {/* Content Area */}
       <div className="p-3 bg-slate-50/40">
-        {activeTab === "preview" && svg && (
+        {activeTab === "preview" && fixedSvg && (
           <div className="flex flex-col items-center justify-center">
             <div 
               className="w-full flex items-center justify-center p-2 bg-white rounded-lg border border-slate-100 min-h-[120px]"
-              dangerouslySetInnerHTML={{ __html: svg }}
+              dangerouslySetInnerHTML={{ __html: fixedSvg }}
             />
             {description && (
               <p className="text-[11px] text-slate-500 italic mt-1.5 text-center">

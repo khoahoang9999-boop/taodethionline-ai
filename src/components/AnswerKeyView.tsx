@@ -67,6 +67,7 @@ interface AnswerKeyViewProps {
   teacherHeadSignature?: string | null;
   creatorName?: string;
   creatorSignature?: string | null;
+  showSignature?: boolean;
 }
 
 export default function AnswerKeyView({
@@ -76,7 +77,7 @@ export default function AnswerKeyView({
   schoolYear,
   grade,
   period,
-  examCode = "101",
+  examCode = "001",
   mcq = [],
   tf = [],
   shortAnswer = [],
@@ -93,6 +94,7 @@ export default function AnswerKeyView({
   teacherHeadSignature,
   creatorName,
   creatorSignature,
+  showSignature = true,
 }: AnswerKeyViewProps) {
   const [activeMcqPopId, setActiveMcqPopId] = useState<number | null>(null);
   const hasShortAnswer = shortAnswer && shortAnswer.length > 0;
@@ -149,9 +151,9 @@ export default function AnswerKeyView({
             <table className="w-full border-collapse border border-black text-[12px] text-center mb-3">
               <thead>
                 <tr className="bg-gray-100 font-bold">
-                  {mcq.map((q) => (
+                  {mcq.map((q, idx) => (
                     <th key={q.id} className="border border-black p-1">
-                      Câu {q.id}
+                      Câu {idx + 1}
                     </th>
                   ))}
                 </tr>
@@ -232,10 +234,10 @@ export default function AnswerKeyView({
                 <span className="text-[11px] text-gray-500 italic">Thầy/cô có thể chọn nhanh đáp án đúng (hệ thống tự động hoán đổi phương án tương ứng) hoặc bấm nút Sửa</span>
               </div>
               <div className="grid grid-cols-1 gap-1.5 text-gray-700">
-                {mcq.map((q) => (
+                {mcq.map((q, idx) => (
                   <div key={q.id} className="flex items-start justify-between gap-2 p-1 rounded hover:bg-white/80 transition-colors">
                     <div className="flex-1">
-                      <span className="font-bold text-blue-900">Câu {q.id}: </span>
+                      <span className="font-bold text-blue-900">Câu {idx + 1}: </span>
                       <span className="text-gray-800 mr-2">{q.question}</span>
                       <div className="inline-flex gap-1 items-center ml-1">
                         {(["A", "B", "C", "D"] as const).map((letter) => (
@@ -294,11 +296,11 @@ export default function AnswerKeyView({
                 </tr>
               </thead>
               <tbody>
-                {tf.map((q) => (
+                {tf.map((q, idx) => (
                   <React.Fragment key={q.id}>
                     <tr className="bg-gray-50/70 font-semibold">
                       <td className="border border-black p-1.5 text-center font-bold text-blue-900" rowSpan={5}>
-                        Câu {q.id}
+                        Câu {idx + 1}
                       </td>
                       <td className="border border-black p-1.5 font-bold" colSpan={2}>
                         {q.question}
@@ -311,7 +313,7 @@ export default function AnswerKeyView({
                             className="text-blue-700 hover:text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 px-2 py-1 rounded text-[11px] font-semibold flex items-center gap-1 mx-auto transition-colors"
                           >
                             <Edit3 className="w-3 h-3" />
-                            Soạn lại câu {q.id}
+                            Soạn lại câu {idx + 1}
                           </button>
                         )}
                         <p className="text-[10px] text-gray-500 mt-1">Đúng 1 ý: 0.1đ<br/>2 ý: 0.25đ<br/>3 ý: 0.5đ<br/>4 ý: 1.0đ</p>
@@ -365,10 +367,10 @@ export default function AnswerKeyView({
                   </tr>
                 </thead>
                 <tbody>
-                  {shortAnswer.map((q) => (
+                  {shortAnswer.map((q, idx) => (
                     <tr key={q.id} className="hover:bg-blue-50/20">
                       <td className="border border-black p-2 text-center font-bold text-blue-900">
-                        Câu {q.id}
+                        Câu {idx + 1}
                       </td>
                       <td className="border border-black p-2 text-black">
                         <div>{q.question}</div>
@@ -433,14 +435,14 @@ export default function AnswerKeyView({
                 </tr>
               </thead>
               <tbody>
-                {applied.map((q) => {
+                {applied.map((q, idx) => {
                   const parsed = parseAppliedQuestion(q.question);
                   const answerLines = formatAnswerLines(q.answer);
 
                   return (
                     <tr key={q.id} className="align-top hover:bg-gray-50/40">
                       <td className="border border-black p-2 text-center font-bold text-blue-900">
-                        Câu {q.id}
+                        Câu {idx + 1}
                         <p className="text-[11px] font-normal text-gray-500">(1,0 điểm)</p>
                       </td>
                       <td className="border border-black p-2 space-y-2">
@@ -526,15 +528,17 @@ export default function AnswerKeyView({
         </div>
 
         {/* SIGNATURE BLOCK */}
-        <SignatureBlock
-          examDateLocation={examDateLocation}
-          bghName={bghName}
-          bghSignature={bghSignature}
-          teacherHeadName={teacherHeadName}
-          teacherHeadSignature={teacherHeadSignature}
-          creatorName={creatorName}
-          creatorSignature={creatorSignature}
-        />
+        {showSignature && (
+          <SignatureBlock
+            examDateLocation={examDateLocation}
+            bghName={bghName}
+            bghSignature={bghSignature}
+            teacherHeadName={teacherHeadName}
+            teacherHeadSignature={teacherHeadSignature}
+            creatorName={creatorName}
+            creatorSignature={creatorSignature}
+          />
+        )}
       </div>
     </div>
   );

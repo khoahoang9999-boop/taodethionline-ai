@@ -2239,8 +2239,10 @@ export interface QuestionLessonAllocation {
   id: number;
   topic: string;
   content: string;
-  level: "Nhận biết" | "Thông hiểu" | "Vận dụng";
+  level: "Nhận biết" | "Thông hiểu" | "Vận dụng" | "Nhận biết & Thông hiểu";
   desc: string;
+  nbCount?: number;
+  thCount?: number;
 }
 
 /**
@@ -2311,10 +2313,85 @@ export function extractMatrixQuestionPlan(
     }
   });
 
-  // 2. Short Answer Plan for Math (Câu 15..18)
+  // 2. True/False Plan (Câu 1..4 for Tin học, Câu 1..2 for Toán) — synced 1-to-1 with Matrix TF blocks
+  const tfPlan: QuestionLessonAllocation[] = [];
+  const targetTfCount = isMath ? 2 : 4;
+  let tfCounter = 1;
+
+  // First pass: award whole 4-statement TF blocks (each = 1.0 điểm) directly from each row's tf_nb + tf_th + tf_vd
+  const tfRowRemainders: { row: any; rIdx: number; rem: number }[] = [];
+  rows.forEach((row: any, rIdx: number) => {
+    const lessonName = row.content || row.topic || `Bài ${rIdx + 1}`;
+    const topicName = row.topic || "";
+    const specRow = findSpecForLesson(lessonName, topicName, rIdx);
+    const totalTfStmts = (Number(row.tf_nb) || 0) + (Number(row.tf_th) || 0) + (Number(row.tf_vd) || 0);
+    const wholeBlocks = Math.floor(totalTfStmts / 4);
+    for (let b = 0; b < wholeBlocks && tfPlan.length < targetTfCount; b++) {
+      const nbPerBlock = wholeBlocks === 1 && totalTfStmts === 4 ? (Number(row.tf_nb) || 2) : 2;
+      const thPerBlock = wholeBlocks === 1 && totalTfStmts === 4 ? (Number(row.tf_th) || 2) : 2;
+      tfPlan.push({
+        id: tfCounter++,
+        topic: topicName,
+        content: lessonName,
+        level: "Nhận biết & Thông hiểu",
+        desc: [specRow?.nb_desc, specRow?.th_desc].filter(Boolean).join(" | "),
+        nbCount: nbPerBlock,
+        thCount: thPerBlock
+      });
+    }
+    const rem = totalTfStmts - wholeBlocks * 4;
+    if (rem > 0) {
+      tfRowRemainders.push({ row, rIdx, rem });
+    }
+  });
+
+  // Second pass (legacy/Math matrices where TF statements may be split < 4 per row):
+  // allocate remaining TF questions to rows with the highest remaining TF statement counts
+  if (tfPlan.length < targetTfCount) {
+    tfRowRemainders.sort((a, b) => b.rem - a.rem);
+    for (const item of tfRowRemainders) {
+      if (tfPlan.length >= targetTfCount) break;
+      const lessonName = item.row.content || item.row.topic || `Bài ${item.rIdx + 1}`;
+      const topicName = item.row.topic || "";
+      const specRow = findSpecForLesson(lessonName, topicName, item.rIdx);
+      tfPlan.push({
+        id: tfCounter++,
+        topic: topicName,
+        content: lessonName,
+        level: "Nhận biết & Thông hiểu",
+        desc: [specRow?.nb_desc, specRow?.th_desc].filter(Boolean).join(" | "),
+        nbCount: 2,
+        thCount: 2
+      });
+    }
+  }
+
+  // Final fallback if matrix had no explicit TF counts
+  if (tfPlan.length < targetTfCount && rows.length > 0) {
+    const secondHalfRows = rows.filter((r: any) => r.halfGroup === "secondHalf");
+    const fallbackPool = secondHalfRows.length > 0 ? secondHalfRows : rows;
+    while (tfPlan.length < targetTfCount) {
+      const r = fallbackPool[tfPlan.length % fallbackPool.length];
+      const rIdx = rows.indexOf(r);
+      const lessonName = r.content || r.topic || `Bài ${rIdx + 1}`;
+      const topicName = r.topic || "";
+      const specRow = findSpecForLesson(lessonName, topicName, Math.max(0, rIdx));
+      tfPlan.push({
+        id: tfCounter++,
+        topic: topicName,
+        content: lessonName,
+        level: "Nhận biết & Thông hiểu",
+        desc: [specRow?.nb_desc, specRow?.th_desc].filter(Boolean).join(" | "),
+        nbCount: 2,
+        thCount: 2
+      });
+    }
+  }
+
+  // 3. Short Answer Plan for Math (Câu 1..4)
   const saPlan: QuestionLessonAllocation[] = [];
   if (isMath) {
-    let saId = 15;
+    let saId = 1;
     rows.forEach((row: any, rIdx: number) => {
       const lessonName = row.content || row.topic || `Bài ${rIdx + 1}`;
       const topicName = row.topic || "";
@@ -2322,22 +2399,21 @@ export function extractMatrixQuestionPlan(
       const saNb = Number(row.sa_nb) || 0;
       const saTh = Number(row.sa_th) || 0;
       const saVd = Number(row.sa_vd) || 0;
-      for (let k = 0; k < saNb && saId <= 18; k++) {
+      for (let k = 0; k < saNb && saId <= 4; k++) {
         saPlan.push({ id: saId++, topic: topicName, content: lessonName, level: "Nhận biết", desc: specRow?.nb_desc || "" });
       }
-      for (let k = 0; k < saTh && saId <= 18; k++) {
+      for (let k = 0; k < saTh && saId <= 4; k++) {
         saPlan.push({ id: saId++, topic: topicName, content: lessonName, level: "Thông hiểu", desc: specRow?.th_desc || "" });
       }
-      for (let k = 0; k < saVd && saId <= 18; k++) {
+      for (let k = 0; k < saVd && saId <= 4; k++) {
         saPlan.push({ id: saId++, topic: topicName, content: lessonName, level: "Vận dụng", desc: specRow?.vd_desc || "" });
       }
     });
   }
 
-  // 3. Applied (Tự luận / Thực hành) Plan (Câu 17..19 for Tin học, Câu 19..21 for Toán)
+  // 4. Applied (Tự luận / Thực hành) Plan (Câu 1..3 for both Tin học and Toán)
   const appliedPlan: QuestionLessonAllocation[] = [];
-  const startAppliedId = isMath ? 19 : 17;
-  let appCounter = startAppliedId;
+  let appCounter = 1;
 
   rows.forEach((row: any, rIdx: number) => {
     const lessonName = row.content || row.topic || `Bài ${rIdx + 1}`;
@@ -2389,7 +2465,7 @@ export function extractMatrixQuestionPlan(
     while (appliedPlan.length < 3) {
       const pick = pool[appliedPlan.length % pool.length];
       appliedPlan.push({
-        id: startAppliedId + appliedPlan.length,
+        id: 1 + appliedPlan.length,
         topic: pick.topic || "",
         content: pick.content || "",
         level: "Vận dụng",
@@ -2400,6 +2476,7 @@ export function extractMatrixQuestionPlan(
 
   return {
     mcqPlan,
+    tfPlan,
     saPlan,
     appliedPlan,
     syncedSpec

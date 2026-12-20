@@ -38,8 +38,21 @@ import {
   getAllSubjectCatalogLessons,
   exportPpctAsJson
 } from "../lib/ppctClient";
-import { parsePpctLessonsFromExcel, extractSmartTextFromExcel, extractLessonKey } from "../lib/excel-parser";
+import { parsePpctLessonsFromExcel, parseFullYearPpctFromExcel, extractSmartTextFromExcel, extractLessonKey } from "../lib/excel-parser";
 import { scanPpctClientFallback } from "../lib/client-ai-fallback";
+import {
+  FullYearLessonAllocation,
+  PpctStageKey,
+  buildDefaultFullYearPpct,
+  getEffectiveFullYearPpct,
+  loadFullYearPpct,
+  saveFullYearPpct,
+  clearFullYearPpct,
+  deriveScopeFromFullYear,
+  mergeScopeIntoFullYear,
+  formatSplitBadgeText,
+  parsePeriodFlags
+} from "../lib/ppctFullYear";
 
 export interface CustomLessonConfig {
   id: string;
@@ -307,6 +320,20 @@ export function getMatchingScopeForSelection(
   const cleanGrade = String(grade || "6").trim();
   const cleanPeriod = (period || "Giữa học kỳ I").trim();
 
+  // 1. First check if the teacher has a saved 4-stage Full-Year PPCT for this subject & grade
+  try {
+    const fullYear = loadFullYearPpct(cleanSubject, cleanGrade);
+    if (fullYear && fullYear.length > 0) {
+      const derived = deriveScopeFromFullYear(fullYear, cleanSubject, cleanGrade, cleanPeriod, {
+        mode: "custom",
+      });
+      if (derived.firstHalfLessons.length > 0 || derived.secondHalfLessons.length > 0) {
+        return derived;
+      }
+    }
+  } catch {}
+
+  // 2. Fallback to permanently saved single-period PPCT preset
   try {
     const raw = localStorage.getItem("TO_KTT_SAVED_PPCT_LIST_V2");
     if (raw) {
@@ -357,12 +384,15 @@ export default function ScopeConfigModal({
   const [mode, setMode] = useState<"default" | "custom">(scopeConfig.mode || "default");
   const [firstHalf, setFirstHalf] = useState<CustomLessonConfig[]>([]);
   const [secondHalf, setSecondHalf] = useState<CustomLessonConfig[]>([]);
+  const [fullYearRows, setFullYearRows] = useState<FullYearLessonAllocation[]>([]);
+  const [fullYearSearch, setFullYearSearch] = useState<string>("");
+  const [focusedLessonKey, setFocusedLessonKey] = useState<string>("");
   const [quickInputText, setQuickInputText] = useState<string>("");
   const [currentPpctName, setCurrentPpctName] = useState<string>(scopeConfig.savedPpctName || "");
   const [currentPpctId, setCurrentPpctId] = useState<string>(scopeConfig.savedPpctId || "");
 
-  // Tabs: "interactive" (Checklist), "quickText" (Text input), "library" (Saved PPCT Presets)
-  const [activeTab, setActiveTab] = useState<"interactive" | "quickText" | "library">("interactive");
+  // Tabs: "fullYear" (4-stage full-year table), "interactive" (Current period), "quickText" (Text input), "library" (Saved PPCT Presets)
+  const [activeTab, setActiveTab] = useState<"fullYear" | "interactive" | "quickText" | "library">("fullYear");
 
   // Catalog Browser Modal / Drawer state
   const [showCatalogModal, setShowCatalogModal] = useState<boolean>(false);
@@ -392,22 +422,20 @@ export default function ScopeConfigModal({
   // Sync state when opened or grade/period/subject changed
   useEffect(() => {
     if (isOpen) {
+      let resolvedScope: ScopeConfigData;
       if (isScopeMatchingSelection(scopeConfig, subject, grade, period)) {
-        setMode(scopeConfig.mode || "default");
-        setFirstHalf(JSON.parse(JSON.stringify(scopeConfig.firstHalfLessons || [])));
-        setSecondHalf(JSON.parse(JSON.stringify(scopeConfig.secondHalfLessons || [])));
-        setQuickInputText(scopeConfig.quickNoteText || "");
-        setCurrentPpctName(scopeConfig.savedPpctName || "");
-        setCurrentPpctId(scopeConfig.savedPpctId || "");
+        resolvedScope = scopeConfig;
       } else {
-        const matched = getMatchingScopeForSelection(subject, grade, period);
-        setMode(matched.mode || "default");
-        setFirstHalf(matched.firstHalfLessons);
-        setSecondHalf(matched.secondHalfLessons);
-        setQuickInputText(matched.quickNoteText || "");
-        setCurrentPpctName(matched.savedPpctName || "");
-        setCurrentPpctId(matched.savedPpctId || "");
+        resolvedScope = getMatchingScopeForSelection(subject, grade, period);
       }
+      setMode(resolvedScope.mode || "default");
+      setFirstHalf(JSON.parse(JSON.stringify(resolvedScope.firstHalfLessons || [])));
+      setSecondHalf(JSON.parse(JSON.stringify(resolvedScope.secondHalfLessons || [])));
+      setQuickInputText(resolvedScope.quickNoteText || "");
+      setCurrentPpctName(resolvedScope.savedPpctName || "");
+      setCurrentPpctId(resolvedScope.savedPpctId || "");
+      setFullYearRows(getEffectiveFullYearPpct(subject, grade, period, resolvedScope));
+      setFocusedLessonKey("");
       loadSavedPresets();
     }
   }, [isOpen, grade, period, scopeConfig, subject]);
@@ -569,13 +597,54 @@ export default function ScopeConfigModal({
   };
 
   const handleResetToStandard = () => {
+    clearFullYearPpct(subject, grade);
     const def = getDefaultScopeForPeriod(subject, grade, period);
     setMode("default");
     setFirstHalf(def.firstHalfLessons);
     setSecondHalf(def.secondHalfLessons);
+    setFullYearRows(buildDefaultFullYearPpct(subject, grade));
     setQuickInputText("");
     setCurrentPpctName("");
     setCurrentPpctId("");
+  };
+
+  // Sync full-year 4-stage table edits directly into firstHalf & secondHalf for the active period
+  const syncFromFullYearRows = (nextRows: FullYearLessonAllocation[]) => {
+    setFullYearRows(nextRows);
+    setMode("custom");
+    const derived = deriveScopeFromFullYear(nextRows, subject, grade, period, {
+      mode: "custom",
+      quickNoteText: quickInputText,
+      savedPpctName: currentPpctName,
+      savedPpctId: currentPpctId,
+    });
+    setFirstHalf(derived.firstHalfLessons);
+    setSecondHalf(derived.secondHalfLessons);
+  };
+
+  const handleUpdateFullYearStage = (rowId: string, stageKey: PpctStageKey, nextVal: number) => {
+    const safeVal = Math.max(0, Math.min(20, Math.floor(nextVal) || 0));
+    const nextRows = fullYearRows.map((row) =>
+      row.id === rowId ? { ...row, [stageKey]: safeVal } : row
+    );
+    syncFromFullYearRows(nextRows);
+  };
+
+  const handleDeleteFullYearRow = (rowId: string) => {
+    const nextRows = fullYearRows.filter((row) => row.id !== rowId);
+    syncFromFullYearRows(nextRows);
+  };
+
+  const handleJumpToFullYearForLesson = (lesson: CustomLessonConfig) => {
+    const synced = mergeScopeIntoFullYear(
+      fullYearRows,
+      { mode: "custom", subject, grade, period, firstHalfLessons: firstHalf, secondHalfLessons: secondHalf },
+      period
+    );
+    setFullYearRows(synced);
+    setFocusedLessonKey(extractLessonKey(lesson.name));
+    setFullYearSearch("");
+    setActiveTab("fullYear");
   };
 
   const handleSelectAll = (listType: "first" | "second", selectState: boolean) => {
@@ -668,6 +737,23 @@ export default function ScopeConfigModal({
     } else {
       setSecondHalf(prev => [...prev, newItem]);
     }
+
+    const { isHk2 } = parsePeriodFlags(period);
+    const p = Math.max(1, customLessonPeriods || 1);
+    setFullYearRows((prev) => [
+      ...prev,
+      {
+        id: newItem.id,
+        lessonNumber: newItem.lessonNumber,
+        name: newItem.name,
+        topicId: newItem.topicId,
+        topicName: newItem.topicName,
+        hk1First: !isHk2 && customLessonTargetGroup === "first" ? p : 0,
+        hk1Second: !isHk2 && customLessonTargetGroup === "second" ? p : 0,
+        hk2First: isHk2 && customLessonTargetGroup === "first" ? p : 0,
+        hk2Second: isHk2 && customLessonTargetGroup === "second" ? p : 0,
+      },
+    ]);
 
     setCustomLessonName("");
     setCustomLessonTopic("");
@@ -809,18 +895,38 @@ export default function ScopeConfigModal({
         data = await scanPpctClientFallback(payload);
       }
 
-      if (data && (data.firstHalfLessons?.length > 0 || data.secondHalfLessons?.length > 0)) {
-        const nextFirst = data.firstHalfLessons || [];
-        const nextSecond = isCuoiKy ? (data.secondHalfLessons || []) : [];
-        setMode("custom");
-        setFirstHalf(nextFirst);
-        setSecondHalf(nextSecond);
-        const firstKeys = new Set(nextFirst.map((l: any) => extractLessonKey(l.name)));
-        const splitCount = nextSecond.filter((l: any) => firstKeys.has(extractLessonKey(l.name))).length;
-        const splitSuffix = splitCount > 0 ? ` (phát hiện ${splitCount} bài chia tiết 2 nửa kỳ)` : "";
-        setSaveSuccessNotice(`✨ ${data.summary || `AI đã quét chuẩn ${nextFirst.length + nextSecond.length} mục bài học`}${splitSuffix}`);
-        setActiveTab("interactive");
-        setTimeout(() => setSaveSuccessNotice(""), 7000);
+      if (data && ((Array.isArray(data.fullYearLessons) && data.fullYearLessons.length > 0) || data.firstHalfLessons?.length > 0 || data.secondHalfLessons?.length > 0)) {
+        if (Array.isArray(data.fullYearLessons) && data.fullYearLessons.length > 0) {
+          const fyList: FullYearLessonAllocation[] = data.fullYearLessons;
+          saveFullYearPpct(subject, grade, fyList);
+          setFullYearRows(fyList);
+          const derived = deriveScopeFromFullYear(fyList, subject, grade, period, { mode: "custom" });
+          setMode("custom");
+          setFirstHalf(derived.firstHalfLessons);
+          setSecondHalf(derived.secondHalfLessons);
+          const multiStageCount = fyList.filter(
+            (r) => [r.hk1First, r.hk1Second, r.hk2First, r.hk2Second].filter((v) => v > 0).length > 1
+          ).length;
+          const splitSuffix = multiStageCount > 0 ? ` (phát hiện ${multiStageCount} bài chia tiết qua mốc kiểm tra)` : "";
+          setSaveSuccessNotice(`✨ ${data.summary || `AI đã quét chuẩn ${fyList.length} bài học theo 4 giai đoạn cả năm`}${splitSuffix}`);
+          setActiveTab("fullYear");
+          setTimeout(() => setSaveSuccessNotice(""), 8000);
+        } else {
+          const nextFirst = data.firstHalfLessons || [];
+          const nextSecond = isCuoiKy ? (data.secondHalfLessons || []) : [];
+          setMode("custom");
+          setFirstHalf(nextFirst);
+          setSecondHalf(nextSecond);
+          const synced = mergeScopeIntoFullYear(
+            fullYearRows,
+            { mode: "custom", subject, grade, period, firstHalfLessons: nextFirst, secondHalfLessons: nextSecond },
+            period
+          );
+          setFullYearRows(synced);
+          setSaveSuccessNotice(`✨ ${data.summary || `AI đã quét chuẩn ${nextFirst.length + nextSecond.length} mục bài học`}`);
+          setActiveTab("interactive");
+          setTimeout(() => setSaveSuccessNotice(""), 7000);
+        }
       } else {
         setAiScanError("AI không trích xuất được danh sách bài học từ tài liệu này. Thầy/cô vui lòng kiểm tra lại file.");
       }
@@ -851,7 +957,7 @@ export default function ScopeConfigModal({
     e.target.value = "";
   };
 
-  // Handle Excel (.xlsx / .xls) Smart Import (Instant offline parser preserving midterm split)
+  // Handle Excel (.xlsx / .xls) Smart Import (Full-year 4-stage parser preserving both cross-half and cross-semester splits)
   const handleImportExcel = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -862,15 +968,36 @@ export default function ScopeConfigModal({
         const buffer = evt.target?.result as ArrayBuffer;
         if (!buffer) return;
 
+        const fyRes = parseFullYearPpctFromExcel(buffer, subject, grade);
         const parseRes = parsePpctLessonsFromExcel(buffer, subject, grade, period);
 
-        if (parseRes.totalLessons === 0) {
+        if (fyRes.lessons.length === 0 && parseRes.totalLessons === 0) {
           setAiScanError("Không nhận diện được cấu trúc bảng Excel trực tiếp. Hãy thử nút 'AI Quét PPCT chuẩn' để AI đọc hiểu tự động!");
           return;
         }
 
         const fileNameWithoutExt = file.name.replace(/\.[^/.]+$/, "");
-        const newPresetName = `PPCT Excel: ${fileNameWithoutExt} (${parseRes.totalLessons} bài - ${parseRes.totalPeriods} tiết)`;
+        let nextFirst = parseRes.firstHalfLessons;
+        let nextSecond = parseRes.secondHalfLessons;
+
+        if (fyRes.lessons.length > 0) {
+          saveFullYearPpct(subject, grade, fyRes.lessons);
+          setFullYearRows(fyRes.lessons);
+          const derived = deriveScopeFromFullYear(fyRes.lessons, subject, grade, period, {
+            mode: "custom",
+            savedPpctName: `PPCT Excel: ${fileNameWithoutExt}`,
+          });
+          if (derived.firstHalfLessons.length > 0 || derived.secondHalfLessons.length > 0) {
+            nextFirst = derived.firstHalfLessons;
+            nextSecond = derived.secondHalfLessons;
+          }
+        }
+
+        const totalLessonsCount = nextFirst.length + nextSecond.length;
+        const totalPeriodsCount =
+          nextFirst.reduce((s, l) => s + (l.periods || 1), 0) +
+          nextSecond.reduce((s, l) => s + (l.periods || 1), 0);
+        const newPresetName = `PPCT Excel: ${fileNameWithoutExt} (${totalLessonsCount} bài - ${totalPeriodsCount} tiết)`;
 
         const saved = await savePpctPermanently({
           name: newPresetName,
@@ -884,23 +1011,24 @@ export default function ScopeConfigModal({
             subject: parseRes.detectedSubject || subject,
             grade: parseRes.detectedGrade || grade,
             period: period,
-            firstHalfLessons: parseRes.firstHalfLessons,
-            secondHalfLessons: parseRes.secondHalfLessons,
+            firstHalfLessons: nextFirst,
+            secondHalfLessons: nextSecond,
             savedPpctName: newPresetName
           }
         });
 
         handleApplyPreset(saved);
         loadSavedPresets();
-        setActiveTab("interactive");
+        setActiveTab(fyRes.lessons.length > 0 ? "fullYear" : "interactive");
+        const splitNames = fyRes.splitLessonNames.length > 0 ? fyRes.splitLessonNames : parseRes.splitLessonNames;
         const splitInfo =
-          parseRes.splitLessonNames && parseRes.splitLessonNames.length > 0
-            ? ` • Phát hiện bài chia 2 nửa kỳ: ${parseRes.splitLessonNames.join(", ")}`
+          splitNames && splitNames.length > 0
+            ? ` • Phát hiện bài chia tiết qua mốc kỳ: ${splitNames.join(", ")}`
             : "";
         setSaveSuccessNotice(
-          `Đã trích xuất ${parseRes.totalLessons} mục bài (${parseRes.totalPeriods} tiết) từ ${file.name}${splitInfo}`
+          `Đã trích xuất ${fyRes.lessons.length || totalLessonsCount} bài học theo 4 giai đoạn từ ${file.name}${splitInfo}`
         );
-        setTimeout(() => setSaveSuccessNotice(""), 6000);
+        setTimeout(() => setSaveSuccessNotice(""), 7000);
       } catch (err) {
         console.error("Lỗi import Excel:", err);
         setAiScanError("Có lỗi khi đọc file Excel. Thầy/cô có thể dùng nút 'AI Quét PPCT chuẩn' để AI phân tích.");
@@ -911,13 +1039,40 @@ export default function ScopeConfigModal({
   };
 
   const handleSaveAndApply = () => {
+    let finalFirst = firstHalf;
+    let finalSecond = secondHalf;
+
+    if (mode === "custom") {
+      const syncedFullYear =
+        activeTab === "fullYear"
+          ? fullYearRows
+          : mergeScopeIntoFullYear(
+              fullYearRows,
+              { mode: "custom", subject, grade, period, firstHalfLessons: firstHalf, secondHalfLessons: secondHalf },
+              period
+            );
+      saveFullYearPpct(subject, grade, syncedFullYear);
+      const derived = deriveScopeFromFullYear(syncedFullYear, subject, grade, period, {
+        mode: "custom",
+        quickNoteText: quickInputText,
+        savedPpctName: currentPpctName,
+        savedPpctId: currentPpctId,
+      });
+      if (activeTab === "fullYear" || derived.firstHalfLessons.length > 0 || derived.secondHalfLessons.length > 0) {
+        finalFirst = derived.firstHalfLessons;
+        finalSecond = derived.secondHalfLessons;
+      }
+    } else {
+      clearFullYearPpct(subject, grade);
+    }
+
     onSaveScope({
       mode,
       subject,
       grade,
       period,
-      firstHalfLessons: firstHalf,
-      secondHalfLessons: secondHalf,
+      firstHalfLessons: finalFirst,
+      secondHalfLessons: finalSecond,
       quickNoteText: quickInputText,
       savedPpctName: currentPpctName,
       savedPpctId: currentPpctId
@@ -1054,7 +1209,26 @@ export default function ScopeConfigModal({
 
           {/* Navigation View Tabs */}
           <div className="flex items-center gap-2 flex-wrap">
-            <div className="bg-white border border-slate-200 rounded-lg p-0.5 flex items-center text-xs shadow-2xs">
+            <div className="bg-white border border-slate-200 rounded-lg p-0.5 flex items-center text-xs shadow-2xs flex-wrap">
+              <button
+                type="button"
+                onClick={() => {
+                  const synced = mergeScopeIntoFullYear(
+                    fullYearRows,
+                    { mode, subject, grade, period, firstHalfLessons: firstHalf, secondHalfLessons: secondHalf },
+                    period
+                  );
+                  setFullYearRows(synced);
+                  setActiveTab("fullYear");
+                }}
+                className={`px-2.5 py-1 rounded-md font-semibold transition-all cursor-pointer flex items-center gap-1 ${
+                  activeTab === "fullYear" ? "bg-indigo-100 text-indigo-900 font-bold" : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>Bảng 4 giai đoạn cả năm</span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => setActiveTab("interactive")}
@@ -1063,7 +1237,7 @@ export default function ScopeConfigModal({
                 }`}
               >
                 <BookOpen className="w-3.5 h-3.5" />
-                <span>Danh sách bài</span>
+                <span>Kỳ hiện tại ({period})</span>
               </button>
 
               <button
@@ -1074,7 +1248,7 @@ export default function ScopeConfigModal({
                 }`}
               >
                 <FolderOpen className="w-3.5 h-3.5" />
-                <span>Kho PPCT đã lưu ({savedPresets.length})</span>
+                <span>Kho PPCT ({savedPresets.length})</span>
               </button>
 
               <button
@@ -1103,7 +1277,247 @@ export default function ScopeConfigModal({
 
         {/* Modal Main Body */}
         <div className="p-4 sm:p-5 overflow-y-auto flex-1 space-y-4 bg-slate-50/50">
-          
+
+          {/* TAB 0: FULL-YEAR 4-STAGE PPCT SPREADSHEET */}
+          {activeTab === "fullYear" && (() => {
+            const { isCuoiKy: isCurCuoi, isHk2: isCurHk2 } = parsePeriodFlags(period);
+            const filteredRows = fullYearRows.filter((r) => {
+              if (!fullYearSearch.trim()) return true;
+              const q = fullYearSearch.toLowerCase().trim();
+              return r.name.toLowerCase().includes(q) || r.topicName.toLowerCase().includes(q);
+            });
+            const sumHk1First = fullYearRows.reduce((s, r) => s + (r.hk1First || 0), 0);
+            const sumHk1Second = fullYearRows.reduce((s, r) => s + (r.hk1Second || 0), 0);
+            const sumHk2First = fullYearRows.reduce((s, r) => s + (r.hk2First || 0), 0);
+            const sumHk2Second = fullYearRows.reduce((s, r) => s + (r.hk2Second || 0), 0);
+
+            const stageCols: { key: PpctStageKey; title: string; sub: string; active: boolean; activeRing: string; headBg: string }[] = [
+              {
+                key: "hk1First",
+                title: "1. Nửa đầu HK I",
+                sub: !isCurHk2 ? (isCurCuoi ? "Đang dùng (30%)" : "Đang dùng (100%)") : "Giữa HK I",
+                active: !isCurHk2,
+                activeRing: "bg-blue-50/80 text-blue-950",
+                headBg: !isCurHk2 ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-700",
+              },
+              {
+                key: "hk1Second",
+                title: "2. Nửa sau HK I",
+                sub: !isCurHk2 && isCurCuoi ? "Đang dùng (70%)" : "Cuối HK I",
+                active: !isCurHk2 && isCurCuoi,
+                activeRing: "bg-indigo-50/80 text-indigo-950",
+                headBg: !isCurHk2 && isCurCuoi ? "bg-indigo-600 text-white" : "bg-slate-100 text-slate-700",
+              },
+              {
+                key: "hk2First",
+                title: "3. Nửa đầu HK II",
+                sub: isCurHk2 ? (isCurCuoi ? "Đang dùng (30%)" : "Đang dùng (100%)") : "Giữa HK II",
+                active: isCurHk2,
+                activeRing: "bg-emerald-50/80 text-emerald-950",
+                headBg: isCurHk2 ? "bg-emerald-600 text-white" : "bg-slate-100 text-slate-700",
+              },
+              {
+                key: "hk2Second",
+                title: "4. Nửa sau HK II",
+                sub: isCurHk2 && isCurCuoi ? "Đang dùng (70%)" : "Cuối HK II",
+                active: isCurHk2 && isCurCuoi,
+                activeRing: "bg-teal-50/80 text-teal-950",
+                headBg: isCurHk2 && isCurCuoi ? "bg-teal-600 text-white" : "bg-slate-100 text-slate-700",
+              },
+            ];
+
+            return (
+              <div className="space-y-3">
+                {/* Action Toolbar */}
+                <div className="bg-white border border-indigo-200 rounded-xl p-3 shadow-xs flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <label className={`px-3 py-1.5 bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white rounded-lg text-xs font-bold transition-all shadow-xs cursor-pointer flex items-center gap-1.5 ${isAiScanningPpct ? "opacity-60 pointer-events-none" : ""}`}>
+                      {isAiScanningPpct ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
+                      <span>{isAiScanningPpct ? "AI đang quét PPCT..." : "✨ AI Quét PPCT cả năm (.xlsx, .docx, .pdf)"}</span>
+                      <input type="file" accept=".xlsx,.xls,.docx,.pdf,.txt,.csv" onChange={handleAiScanFileInput} className="hidden" />
+                    </label>
+
+                    {referenceFiles.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={isAiScanningPpct}
+                        onClick={() => runAiScanPpct(referenceFiles)}
+                        className="px-3 py-1.5 bg-violet-100 hover:bg-violet-200 text-violet-900 border border-violet-300 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-violet-700" />
+                        <span>Quét lại tệp đã tải ({referenceFiles.length})</span>
+                      </button>
+                    )}
+
+                    <label className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-all shadow-xs cursor-pointer flex items-center gap-1.5">
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>Nhập nhanh Excel (4 giai đoạn)</span>
+                      <input type="file" accept=".xlsx,.xls" onChange={handleImportExcel} className="hidden" />
+                    </label>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomLessonTargetGroup("first");
+                        setShowCustomLessonModal(true);
+                      }}
+                      className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Thêm bài mới</span>
+                    </button>
+                  </div>
+
+                  <div className="relative min-w-[180px] flex-1 sm:flex-initial">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={fullYearSearch}
+                      onChange={(e) => setFullYearSearch(e.target.value)}
+                      placeholder="Tìm nhanh bài học..."
+                      className="w-full pl-8 pr-2.5 py-1.5 text-xs border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 outline-none bg-slate-50 focus:bg-white"
+                    />
+                  </div>
+                </div>
+
+                {/* Clear Explainer Banner */}
+                <div className="bg-indigo-50/80 border border-indigo-200 rounded-xl px-3.5 py-2.5 text-[11px] text-indigo-950 flex items-start gap-2">
+                  <Info className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+                  <div className="leading-relaxed">
+                    <strong>Phân bổ PPCT chuẩn theo 4 giai đoạn cả năm:</strong> Nhập trực tiếp số tiết của mỗi bài vào đúng cột giai đoạn giảng dạy (để <strong>0</strong> nếu không dạy ở giai đoạn đó).
+                    Hệ thống hỗ trợ linh hoạt mọi bài vắt qua mốc kiểm tra: VD <em>Bài 9 (Tin 6)</em>: <strong>Sau HK I = 2, Đầu HK II = 1</strong>; hoặc <em>Bài 12 (Toán 8)</em>: <strong>Đầu HK I = 1, Sau HK I = 2</strong> — tự đồng bộ chính xác cho cả 4 kỳ kiểm tra!
+                  </div>
+                </div>
+
+                {/* 4-Stage Spreadsheet Table */}
+                <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs">
+                  <div className="max-h-[48vh] overflow-auto">
+                    <table className="w-full text-left text-xs border-collapse">
+                      <thead className="sticky top-0 z-10 shadow-2xs">
+                        <tr>
+                          <th className="py-2.5 px-2.5 bg-slate-100 text-slate-700 font-bold text-center w-10 border-b border-r border-slate-200">STT</th>
+                          <th className="py-2.5 px-3 bg-slate-100 text-slate-800 font-bold border-b border-r border-slate-200 min-w-[220px]">Bài học / Chương - Chủ đề</th>
+                          {stageCols.map((col) => (
+                            <th key={col.key} className={`py-2 px-2 font-bold text-center w-28 border-b border-r border-slate-200 ${col.headBg}`}>
+                              <div className="text-[11px] leading-tight">{col.title}</div>
+                              <div className={`text-[9.5px] font-semibold mt-0.5 ${col.active ? "text-white/90" : "text-slate-500"}`}>{col.sub}</div>
+                            </th>
+                          ))}
+                          <th className="py-2.5 px-2 bg-slate-100 text-slate-700 font-bold text-center w-14 border-b border-r border-slate-200">Tổng</th>
+                          <th className="py-2.5 px-2 bg-slate-100 text-slate-700 font-bold text-center w-10 border-b border-slate-200">Xóa</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {filteredRows.length === 0 ? (
+                          <tr>
+                            <td colSpan={8} className="py-8 text-center text-slate-500 text-xs">
+                              Chưa có bài học nào. Bấm <strong>AI Quét PPCT cả năm</strong>, <strong>Nhập Excel</strong> hoặc <strong>Thêm bài mới</strong>.
+                            </td>
+                          </tr>
+                        ) : (
+                          filteredRows.map((row, idx) => {
+                            const rowTotal = (row.hk1First || 0) + (row.hk1Second || 0) + (row.hk2First || 0) + (row.hk2Second || 0);
+                            const splitBadge = formatSplitBadgeText(row);
+                            const isFocused = focusedLessonKey && extractLessonKey(row.name) === focusedLessonKey;
+                            return (
+                              <tr
+                                key={row.id}
+                                className={
+                                  isFocused
+                                    ? "bg-amber-50 ring-2 ring-inset ring-amber-400"
+                                    : splitBadge
+                                    ? "bg-violet-50/40 hover:bg-violet-50/70"
+                                    : "hover:bg-slate-50/80"
+                                }
+                              >
+                                <td className="py-2 px-2 text-center text-slate-500 font-medium border-r border-slate-100">{idx + 1}</td>
+                                <td className="py-2 px-3 border-r border-slate-100">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-bold text-slate-800">{row.name}</span>
+                                    {splitBadge && (
+                                      <span className="text-[9.5px] font-bold bg-violet-100 text-violet-800 border border-violet-300 px-1.5 py-0.2 rounded">
+                                        {splitBadge}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[10px] text-slate-500 truncate max-w-xs">{row.topicName}</div>
+                                </td>
+                                {stageCols.map((col) => {
+                                  const val = row[col.key] || 0;
+                                  return (
+                                    <td
+                                      key={col.key}
+                                      className={`py-1.5 px-1.5 text-center border-r border-slate-100 ${col.active ? col.activeRing : ""}`}
+                                    >
+                                      <div className="inline-flex items-center justify-center gap-0.5 bg-white border border-slate-300 rounded-md px-0.5 py-0.5 shadow-2xs">
+                                        <button
+                                          type="button"
+                                          disabled={val <= 0}
+                                          onClick={() => handleUpdateFullYearStage(row.id, col.key, val - 1)}
+                                          className="w-5 h-5 rounded text-slate-600 hover:bg-slate-100 font-bold text-xs disabled:opacity-25 cursor-pointer"
+                                        >
+                                          -
+                                        </button>
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          max={20}
+                                          value={val}
+                                          onChange={(e) => handleUpdateFullYearStage(row.id, col.key, parseInt(e.target.value, 10) || 0)}
+                                          className={`w-7 text-center text-xs font-extrabold outline-none ${val > 0 ? "text-indigo-900" : "text-slate-300"}`}
+                                        />
+                                        <button
+                                          type="button"
+                                          disabled={val >= 20}
+                                          onClick={() => handleUpdateFullYearStage(row.id, col.key, val + 1)}
+                                          className="w-5 h-5 rounded text-slate-600 hover:bg-slate-100 font-bold text-xs disabled:opacity-25 cursor-pointer"
+                                        >
+                                          +
+                                        </button>
+                                      </div>
+                                    </td>
+                                  );
+                                })}
+                                <td className="py-2 px-2 text-center font-extrabold text-slate-800 border-r border-slate-100">
+                                  {rowTotal}t
+                                </td>
+                                <td className="py-2 px-1 text-center">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteFullYearRow(row.id)}
+                                    className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                                    title="Xóa bài này khỏi bảng PPCT"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                      <tfoot className="bg-slate-100 border-t-2 border-slate-300 font-extrabold text-xs sticky bottom-0">
+                        <tr>
+                          <td colSpan={2} className="py-2 px-3 text-right text-slate-700 border-r border-slate-200">
+                            Tổng số tiết mỗi giai đoạn:
+                          </td>
+                          <td className="py-2 px-2 text-center text-blue-800 border-r border-slate-200">{sumHk1First} tiết</td>
+                          <td className="py-2 px-2 text-center text-indigo-800 border-r border-slate-200">{sumHk1Second} tiết</td>
+                          <td className="py-2 px-2 text-center text-emerald-800 border-r border-slate-200">{sumHk2First} tiết</td>
+                          <td className="py-2 px-2 text-center text-teal-800 border-r border-slate-200">{sumHk2Second} tiết</td>
+                          <td className="py-2 px-2 text-center text-slate-900 border-r border-slate-200">
+                            {sumHk1First + sumHk1Second + sumHk2First + sumHk2Second}t
+                          </td>
+                          <td></td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
           {/* TAB 1: SAVED PPCT LIBRARY */}
           {activeTab === "library" && (
             <div className="space-y-4 bg-white border border-slate-200 rounded-2xl p-5 shadow-xs">
@@ -1603,15 +2017,15 @@ export default function ScopeConfigModal({
 
                               <button
                                 type="button"
-                                onClick={() => handleSplitLessonAcrossHalves("first", lesson)}
-                                className={`p-1 rounded transition-colors cursor-pointer ${
-                                  partner
-                                    ? "text-violet-700 bg-violet-100 border border-violet-300"
-                                    : "text-slate-500 hover:text-violet-700 bg-slate-100 hover:bg-violet-50"
+                                onClick={() => handleJumpToFullYearForLesson(lesson)}
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                                  partner || lesson.splitNote
+                                    ? "text-violet-800 bg-violet-100 border border-violet-300"
+                                    : "text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200"
                                 }`}
-                                title={partner ? "Bài đã được chia ở cả 2 nửa kỳ" : "Chia tiết bài này sang cả Nửa sau kỳ (VD: 1t nửa đầu + 2t nửa sau)"}
+                                title="Mở bảng 4 giai đoạn cả năm để chia số tiết bài này vào đúng kỳ (Đầu HK I • Sau HK I • Đầu HK II • Sau HK II)"
                               >
-                                <Split className="w-3.5 h-3.5" />
+                                Phân 4 kỳ
                               </button>
 
                               <button
@@ -1763,15 +2177,15 @@ export default function ScopeConfigModal({
 
                               <button
                                 type="button"
-                                onClick={() => handleSplitLessonAcrossHalves("second", lesson)}
-                                className={`p-1 rounded transition-colors cursor-pointer ${
-                                  partner
-                                    ? "text-violet-700 bg-violet-100 border border-violet-300"
-                                    : "text-slate-500 hover:text-violet-700 bg-slate-100 hover:bg-violet-50"
+                                onClick={() => handleJumpToFullYearForLesson(lesson)}
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                                  partner || lesson.splitNote
+                                    ? "text-violet-800 bg-violet-100 border border-violet-300"
+                                    : "text-violet-700 bg-violet-50 hover:bg-violet-100 border border-violet-200"
                                 }`}
-                                title={partner ? "Bài đã được chia ở cả 2 nửa kỳ" : "Chia tiết bài này sang cả Nửa đầu kỳ (VD: 1t nửa đầu + 2t nửa sau)"}
+                                title="Mở bảng 4 giai đoạn cả năm để chia số tiết bài này vào đúng kỳ (VD: Sau HK I 2t + Đầu HK II 1t)"
                               >
-                                <Split className="w-3.5 h-3.5" />
+                                Phân 4 kỳ
                               </button>
 
                               <button

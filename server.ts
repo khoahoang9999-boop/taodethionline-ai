@@ -1,7 +1,7 @@
 import fs from "fs";
 import express from "express";
 import path from "path";
-import { GoogleGenAI, ThinkingLevel } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 import mammoth from "mammoth";
 import * as XLSX from "xlsx";
 import dotenv from "dotenv";
@@ -13,6 +13,8 @@ import {
   syncSpecificationWithMatrix,
   extractMatrixQuestionPlan
 } from "./src/data/textbooks";
+import { normalizeMatrixPercentages } from "./src/lib/matrixUtils";
+import { fixDiagramSvg } from "./src/lib/svgDiagramFixer";
 import { ALL_MATH_TEXTBOOKS } from "./src/data/math";
 import {
   getAllAccounts,
@@ -66,7 +68,10 @@ function getAI(): GoogleGenAI {
     if (!key) {
       console.warn("GEMINI_API_KEY is not set yet in environment variables.");
     }
-    aiClient = new GoogleGenAI({ apiKey: key || "" });
+    aiClient = new GoogleGenAI({
+      apiKey: key || "",
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+    });
   }
   return aiClient;
 }
@@ -232,11 +237,12 @@ function normalizeMatrixPercentagesBackend(matrix: any[], isFinalExam: boolean =
   }));
 }
 
-// Helper: Danh sách Model AI ưu tiên (ưu tiên gemini-3.1-flash-lite, tự động dự phòng sang các model miễn phí tương đương nếu Key không hỗ trợ)
+// Helper: Danh sách Model AI ưu tiên theo Interactions API (gemini-3.5-flash-lite, gemini-helium và dự phòng)
 const GEMINI_CANDIDATE_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-helium",
   "gemini-3.1-flash-lite",
   "gemini-3.1-flash-lite-preview",
-  "gemini-3.5-flash-lite",
   "gemini-2.5-flash"
 ];
 
@@ -244,8 +250,77 @@ function resolveGeminiModelName(name?: string): string {
   return GEMINI_CANDIDATE_MODELS[0];
 }
 
+function convertPartsToInteractionInput(parts: any[]): any[] {
+  if (!Array.isArray(parts)) {
+    return [{ type: "text", text: String(parts || "") }];
+  }
+  const blocks: any[] = [];
+  for (const p of parts) {
+    if (!p) continue;
+    if (typeof p === "string") {
+      blocks.push({ type: "text", text: p });
+    } else if (p.inlineData && p.inlineData.data) {
+      const mime = String(p.inlineData.mimeType || "application/octet-stream");
+      const blockType = mime.startsWith("image/")
+        ? "image"
+        : mime.startsWith("audio/")
+          ? "audio"
+          : mime.startsWith("video/")
+            ? "video"
+            : "document";
+      blocks.push({
+        type: blockType,
+        mime_type: mime,
+        data: p.inlineData.data,
+      });
+    } else if (typeof p.text === "string") {
+      blocks.push({ type: "text", text: p.text });
+    }
+  }
+  return blocks.length > 0 ? blocks : [{ type: "text", text: "" }];
+}
+
+function extractInteractionOutputText(interaction: any): string {
+  if (!interaction) return "";
+  if (typeof interaction.output_text === "string" && interaction.output_text.trim()) {
+    return interaction.output_text;
+  }
+  if (Array.isArray(interaction.steps)) {
+    const texts = interaction.steps
+      .filter((s: any) => s?.type === "model_output" && Array.isArray(s.content))
+      .flatMap((s: any) => s.content)
+      .filter((c: any) => c?.type === "text" && typeof c.text === "string")
+      .map((c: any) => c.text);
+    if (texts.length > 0) return texts.join("");
+  }
+  if (Array.isArray(interaction.outputs)) {
+    const texts = interaction.outputs
+      .filter((o: any) => o?.type === "text" && typeof o.text === "string")
+      .map((o: any) => o.text);
+    if (texts.length > 0) return texts.join("");
+  }
+  return "";
+}
+
 let lastWorkingModel: string = GEMINI_CANDIDATE_MODELS[0];
 let globalKeyOffset = 0;
+
+type TaskComplexity = "light" | "balanced" | "high";
+
+function resolveThinkingLevelForModel(modelName: string, complexity: TaskComplexity = "light"): string | undefined {
+  const m = String(modelName || "").toLowerCase();
+  if (m === "gemini-3.5-flash-lite") {
+    if (complexity === "high") return "medium";
+    if (complexity === "balanced") return "low";
+    return "minimal";
+  }
+  if (m === "gemini-helium") {
+    if (complexity === "high") return "high";
+    if (complexity === "balanced") return "medium";
+    return "low";
+  }
+  return undefined;
+}
 
 async function executeGeminiWithFailover({
   userApiKeys = [],
@@ -253,7 +328,8 @@ async function executeGeminiWithFailover({
   parts,
   config,
   validateJson = true,
-  validator
+  validator,
+  taskComplexity = "light"
 }: {
   userApiKeys?: any[];
   userCode?: string;
@@ -261,6 +337,7 @@ async function executeGeminiWithFailover({
   config?: any;
   validateJson?: boolean;
   validator?: (parsed: any) => boolean;
+  taskComplexity?: TaskComplexity;
 }) {
   const pool = await getApiKeyPool(userApiKeys, userCode);
   if (pool.length === 0) {
@@ -301,12 +378,18 @@ async function executeGeminiWithFailover({
 
     let client: GoogleGenAI;
     try {
-      client = new GoogleGenAI({ apiKey: keyItem.key });
+      client = new GoogleGenAI({
+        apiKey: keyItem.key,
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+      });
     } catch (err: any) {
       console.log(`[Failover] Key #${keyIdx + 1} (${keyLabel}) lỗi khởi tạo:`, err.message);
       lastError = err;
       continue;
     }
+
+    const interactionInput = convertPartsToInteractionInput(parts);
+    const wantsJson = Boolean(validateJson || config?.responseMimeType === "application/json");
 
     for (const modelName of candidateModels) {
       const maxAttempts = 4;
@@ -315,22 +398,38 @@ async function executeGeminiWithFailover({
       while (attempt < maxAttempts) {
         attempt++;
         try {
-          console.log(`[Failover Test] Model: ${modelName} | Key #${keyIdx + 1}/${pool.length} (${keyLabel}) [Lần thử ${attempt}/${maxAttempts}]...`);
-          
-          const mergedConfig: any = validateJson
-            ? { responseMimeType: "application/json", ...config }
-            : { ...config };
+          console.log(`[Failover Test] Interactions API | Model: ${modelName} | Key #${keyIdx + 1}/${pool.length} (${keyLabel}) [Lần thử ${attempt}/${maxAttempts}]...`);
 
-          const genResult = await client.models.generateContent({
+          const createParams: any = {
             model: modelName,
-            contents: parts,
-            config: mergedConfig
-          });
+            input: interactionInput,
+            store: false,
+          };
+          if (wantsJson) {
+            createParams.response_format = {
+              type: "text",
+              mime_type: "application/json",
+            };
+          }
+          const genConfig: Record<string, any> = {};
+          if (config?.maxOutputTokens) {
+            genConfig.max_output_tokens = config.maxOutputTokens;
+          }
+          const thinkingLevel = resolveThinkingLevelForModel(modelName, taskComplexity);
+          if (thinkingLevel) {
+            genConfig.thinking_level = thinkingLevel;
+          }
+          if (Object.keys(genConfig).length > 0) {
+            createParams.generation_config = genConfig;
+          }
 
-          if (genResult && genResult.text) {
+          const interaction = await client.interactions.create(createParams);
+          const outputText = extractInteractionOutputText(interaction);
+
+          if (outputText) {
             if (validateJson) {
               try {
-                const parsedCheck = extractAndParseJson(genResult.text);
+                const parsedCheck = extractAndParseJson(outputText);
                 if (validator && !validator(parsedCheck)) {
                   throw new Error("Dữ liệu JSON AI trả về thiếu trường bắt buộc.");
                 }
@@ -344,22 +443,23 @@ async function executeGeminiWithFailover({
                 break;
               }
             }
-            console.log(`✅ [Failover Success] Thành công với Model [${modelName}] sử dụng Key #${keyIdx + 1} (${keyLabel})!`);
+            console.log(`✅ [Failover Success] Thành công với Interactions API [${modelName}] sử dụng Key #${keyIdx + 1} (${keyLabel})!`);
             lastWorkingModel = modelName;
-            return genResult;
+            return { text: outputText };
           }
         } catch (err: any) {
           const errMsg = getErrorMessage(err);
           console.warn(`⚠️ [Failover Warning] Model ${modelName} với Key #${keyIdx + 1} (${keyLabel}) gặp lỗi: ${errMsg}`);
           lastError = err;
 
-          // Only mark a key as truly invalid if Google explicitly says the API key itself is invalid
+          // Only mark a key as truly invalid if Google explicitly says the API key itself is invalid or proxy disabled
           const isExplicitKeyInvalid =
             errMsg.includes("API_KEY_INVALID") ||
             errMsg.includes("API key not valid") ||
             errMsg.includes("API_KEY_NOT_FOUND") ||
             errMsg.includes("pass a valid API key") ||
-            errMsg.includes("ACCESS_TOKEN_TYPE_UNSUPPORTED");
+            errMsg.includes("ACCESS_TOKEN_TYPE_UNSUPPORTED") ||
+            errMsg.includes("PROXY_GENERATION_DISABLED");
 
           if (isExplicitKeyInvalid) {
             invalidKeySet.add(keyItem.key);
@@ -884,48 +984,18 @@ function normalizeMatrixAndSpecCounts(matrix: any[], spec: any[], subject?: stri
       }
     }
   } else {
-    const mcqNbList = matrix.map(r => Number(r.mcq_nb) || 0);
-    const mcqThList = matrix.map(r => Number(r.mcq_th) || 0);
-    const tfNbList = matrix.map(r => Number(r.tf_nb) || 0);
-    const tfThList = matrix.map(r => Number(r.tf_th) || 0);
-    const tlVdList = matrix.map((r) => {
-      if (isTin6GK1 && String(r.topic || "").toLowerCase().includes("chủ đề 2")) {
-        return 0;
+    const isFinalExam = Boolean(period && period.toLowerCase().includes("cuối"));
+    const balanced = normalizeMatrixPercentages(matrix, isFinalExam, {
+      subject,
+      grade,
+      period,
+      isTin6GK1,
+    });
+    for (let idx = 0; idx < matrix.length; idx++) {
+      if (balanced[idx]) {
+        Object.assign(matrix[idx], balanced[idx]);
       }
-      return Number(r.tl_vd) || 0;
-    });
-
-    const allowedVdIndices = isTin6GK1
-      ? matrix
-          .map((r, idx) => (String(r.topic || "").toLowerCase().includes("chủ đề 1") ? idx : -1))
-          .filter(idx => idx !== -1)
-      : undefined;
-
-    adjustSum(mcqNbList, 8);
-    adjustSum(mcqThList, 4);
-    adjustSum(tfNbList, 8);
-    adjustSum(tfThList, 8);
-    adjustSum(tlVdList, 3, allowedVdIndices);
-
-    matrix.forEach((r, idx) => {
-      r.mcq_nb = mcqNbList[idx];
-      r.mcq_th = mcqThList[idx];
-      r.mcq_vd = 0;
-
-      r.tf_nb = tfNbList[idx];
-      r.tf_th = tfThList[idx];
-      r.tf_vd = 0;
-
-      r.tl_nb = 0;
-      r.tl_th = 0;
-      r.tl_vd = tlVdList[idx];
-
-      r.total_nb = r.mcq_nb + r.tf_nb;
-      r.total_th = r.mcq_th + r.tf_th;
-      r.total_vd = r.tl_vd;
-
-      r.totalPoints = Number(((r.total_nb * 0.25) + (r.total_th * 0.25) + (r.total_vd * 1.0)).toFixed(2));
-    });
+    }
 
     // Synchronize specification counts with matrix
     if (spec && Array.isArray(spec) && spec.length > 0) {
@@ -1567,50 +1637,37 @@ app.post("/api/admin/accounts/renew", async (req, res) => {
       const targetSemesterLabel = isHk2 ? "HỌC KỲ II" : "HỌC KỲ I";
 
       const systemPrompt = `Bạn là AI Chuyên gia Phân tích Phân phối chương trình (PPCT) và Kế hoạch giáo dục nhà trường theo Chương trình GDPT 2018.
-Nhiệm vụ: Đọc kỹ toàn bộ tệp/văn bản PPCT được cung cấp và trích xuất CHÍNH XÁC danh sách bài học, chương/chủ đề và số tiết dạy thực tế cho:
-- Môn học: ${subject}
-- Lớp: ${grade}
-- Kỳ kiểm tra đang chọn: ${period} (${targetSemesterLabel} - ${isCuoiKy ? "CUỐI KỲ: chia 2 nửa đầu/sau" : "GIỮA KỲ: chỉ lấy nửa đầu kỳ"})
+Nhiệm vụ: Đọc kỹ toàn bộ tệp/văn bản PPCT được cung cấp và phân bổ CHÍNH XÁC số tiết từng bài học vào 4 GIAI ĐOẠN CẢ NĂM HỌC cho môn ${subject} lớp ${grade} (kỳ đang chọn: ${period}):
+1. "hk1First": Số tiết dạy ở Nửa đầu HK I (từ đầu năm đến TRƯỚC Kiểm tra giữa HK I).
+2. "hk1Second": Số tiết dạy ở Nửa sau HK I (từ SAU Kiểm tra giữa HK I đến TRƯỚC Kiểm tra cuối HK I).
+3. "hk2First": Số tiết dạy ở Nửa đầu HK II (từ đầu HK II đến TRƯỚC Kiểm tra giữa HK II).
+4. "hk2Second": Số tiết dạy ở Nửa sau HK II (từ SAU Kiểm tra giữa HK II đến TRƯỚC Kiểm tra cuối HK II).
 
 QUY TẮC QUÉT CHUẨN BẮT BUỘC:
-1. LỌC ĐÚNG HỌC KỲ: Nếu tài liệu chứa cả Học kỳ I và Học kỳ II (cả năm), CHỈ trích xuất các bài thuộc ${targetSemesterLabel}.
-2. NHẬN DIỆN MỐC KIỂM TRA GIỮA KỲ CHÍNH XÁC:
-   - Tìm dòng "Kiểm tra giữa học kỳ", "KT giữa kỳ", "Đánh giá giữa kỳ" (hoặc mốc tuần 8-9 đối với HK I, tuần 26-27 đối với HK II).
-   - Các bài / tiết dạy TRƯỚC mốc Kiểm tra giữa kỳ thuộc "firstHalfLessons" (Nửa đầu kỳ).
-   - Các bài / tiết dạy SAU mốc Kiểm tra giữa kỳ đến trước Kiểm tra cuối kỳ thuộc "secondHalfLessons" (Nửa sau kỳ).
-3. QUY TẮC ĐẶC BIỆT CHO BÀI HỌC TRẢI QUA CẢ 2 NỬA KỲ (SPLIT LESSON - RẤT QUAN TRỌNG):
-   - Trong thực tế PPCT (đặc biệt môn Toán), một bài học có thể dạy một phần tiết trước Kiểm tra giữa kỳ và các tiết còn lại sau Kiểm tra giữa kỳ.
-   - Ví dụ: "Bài 12. Hình bình hành" có tổng 3 tiết, trong đó 1 tiết ở nửa đầu kỳ I (trước KT giữa kỳ I) và 2 tiết ở nửa sau kỳ I (sau KT giữa kỳ I).
-   - Khi gặp bài học chia 2 nửa như vậy:
-     * Nếu kỳ kiểm tra là GIỮA KỲ: chỉ đưa bài đó vào "firstHalfLessons" với đúng số tiết dạy trước mốc giữa kỳ (VD: periods = 1, splitNote = "Phần nửa đầu kỳ: 1 tiết"), và "secondHalfLessons" = [].
-     * Nếu kỳ kiểm tra là CUỐI KỲ: BẮT BUỘC tách thành 2 phần tử RIÊNG BIỆT (giữ nguyên tên bài chuẩn giống nhau, không ghi '(tiết 1)' vào tên chính):
-       - Trong "firstHalfLessons": { "lessonNumber": "Bài 12", "name": "Bài 12. Hình bình hành", "topicName": "Chương III. Tứ giác", "periods": 1, "splitNote": "Tiết 1 (nửa đầu kỳ)" }
-       - Trong "secondHalfLessons": { "lessonNumber": "Bài 12", "name": "Bài 12. Hình bình hành", "topicName": "Chương III. Tứ giác", "periods": 2, "splitNote": "Tiết 2-3 (nửa sau kỳ)" }
-4. GỘP TIẾT CÙNG NỬA KỲ: Nếu một bài học được ghi thành nhiều dòng (mỗi tiết 1 dòng) trong CÙNG một nửa kỳ, hãy gộp thành 1 bài duy nhất và CỘNG DỒN tổng số tiết trong nửa kỳ đó.
-5. LOẠI BỎ CÁC DÒNG KHÔNG PHẢI BÀI HỌC KIẾN THỨC: Bỏ qua các dòng "Kiểm tra giữa kỳ", "Kiểm tra cuối kỳ", "Ôn tập giữa kỳ", "Ôn tập cuối kỳ", "Trả bài kiểm tra", "Chữa bài kiểm tra", dòng tổng cộng/chữ ký.
-6. CHUẨN HÓA TÊN CHƯƠNG/CHỦ ĐỀ: Dùng tên ${isMath ? "Chương (VD: Chương I. Đa thức, Chương III. Tứ giác)" : "Chủ đề (VD: Chủ đề 1. Máy tính và cộng đồng)"} rõ ràng theo PPCT và SGK GDPT 2018.
+1. PHÂN BIỆT RÕ CẢ 2 TRƯỜNG HỢP BÀI HỌC CHIA TIẾT QUA MỐC KIỂM TRA:
+   - Trường hợp A (vắt qua mốc Giữa kỳ cùng học kỳ): Ví dụ môn Toán 8, "Bài 12. Hình bình hành" (3 tiết) có 1 tiết trước KT giữa HK I và 2 tiết sau KT giữa HK I => hk1First: 1, hk1Second: 2, hk2First: 0, hk2Second: 0.
+   - Trường hợp B (vắt qua mốc Học kỳ I sang Học kỳ II - RẤT PHỔ BIẾN): Ví dụ môn Tin học 6, "Bài 9. An toàn thông tin trên Internet" (3 tiết) dạy 2 tiết ở cuối HK I (sau KT giữa HK I) và 1 tiết ở đầu HK II (trước KT giữa HK II) => hk1First: 0, hk1Second: 2, hk2First: 1, hk2Second: 0. TUYỆT ĐỐI KHÔNG đưa Bài 9 vào hk1First!
+2. NHẬN DIỆN ĐÚNG CÁC MỐC KIỂM TRA & CHUYỂN HỌC KỲ:
+   - Tìm các dòng "Kiểm tra giữa học kỳ I", "Kiểm tra cuối học kỳ I", "Học kỳ II", "Kiểm tra giữa học kỳ II", "Kiểm tra cuối học kỳ II" (hoặc mốc tuần: Tuần 1-9 là hk1First, 10-18 là hk1Second, 19-27 là hk2First, 28-35 là hk2Second).
+   - Nếu tài liệu chỉ chứa dữ liệu của 1 học kỳ (${targetSemesterLabel}), hãy điền số tiết cho 2 giai đoạn của học kỳ đó và để 0 cho học kỳ còn lại.
+3. GỘP TIẾT CÙNG GIAI ĐOẠN: Nếu 1 bài học có nhiều dòng (VD: Bài 12 tiết 2, Bài 12 tiết 3) trong CÙNG 1 giai đoạn, gộp thành 1 mục duy nhất theo tên bài chuẩn (bỏ phần "(tiết 1)", "(T2)" khỏi tên bài) và cộng dồn tổng số tiết cho từng giai đoạn.
+4. LOẠI BỎ CÁC DÒNG KHÔNG PHẢI BÀI HỌC KIẾN THỨC: Bỏ qua các dòng "Kiểm tra giữa kỳ", "Kiểm tra cuối kỳ", "Ôn tập giữa kỳ", "Ôn tập cuối kỳ", "Trả bài kiểm tra", "Chữa bài", dòng tổng cộng/chữ ký.
+5. CHUẨN HÓA TÊN CHƯƠNG/CHỦ ĐỀ: Dùng tên ${isMath ? "Chương (VD: Chương I. Đa thức, Chương III. Tứ giác)" : "Chủ đề (VD: Chủ đề 1. Máy tính và cộng đồng)"} rõ ràng theo PPCT và SGK GDPT 2018.
 
 Hãy trả về DUY NHẤT JSON theo đúng cấu trúc:
 {
-  "summary": "Tóm tắt ngắn gọn kết quả quét PPCT (nêu rõ nếu có bài chia tiết 2 nửa kỳ)",
+  "summary": "Tóm tắt ngắn gọn kết quả quét PPCT (nêu rõ các bài chia tiết qua mốc kiểm tra nếu có)",
   "detectedSubject": "${subject}",
   "detectedGrade": "${grade}",
-  "firstHalfLessons": [
+  "fullYearLessons": [
     {
       "lessonNumber": "Bài 1",
-      "name": "Bài 1. Tên bài học",
+      "name": "Bài 1. Tên bài học chuẩn",
       "topicName": "${isMath ? "Chương I. Tên chương" : "Chủ đề 1. Tên chủ đề"}",
-      "periods": 2,
-      "splitNote": ""
-    }
-  ],
-  "secondHalfLessons": [
-    {
-      "lessonNumber": "Bài 12",
-      "name": "Bài 12. Hình bình hành",
-      "topicName": "${isMath ? "Chương III. Tứ giác" : "Chủ đề 3. Tên chủ đề"}",
-      "periods": 2,
-      "splitNote": "Tiết 2-3 (nửa sau kỳ)"
+      "hk1First": 2,
+      "hk1Second": 0,
+      "hk2First": 0,
+      "hk2Second": 0
     }
   ]
 }`;
@@ -1632,6 +1689,7 @@ Hãy trả về DUY NHẤT JSON theo đúng cấu trúc:
         userApiKeys,
         userCode,
         parts,
+        taskComplexity: "light",
         config: {
           responseMimeType: "application/json",
           temperature: 0.1,
@@ -1641,43 +1699,112 @@ Hãy trả về DUY NHẤT JSON theo đúng cấu trúc:
           Boolean(
             parsed &&
               typeof parsed === "object" &&
-              ((Array.isArray(parsed.firstHalfLessons) && parsed.firstHalfLessons.length > 0) ||
+              ((Array.isArray(parsed.fullYearLessons) && parsed.fullYearLessons.length > 0) ||
+                (Array.isArray(parsed.firstHalfLessons) && parsed.firstHalfLessons.length > 0) ||
                 (Array.isArray(parsed.secondHalfLessons) && parsed.secondHalfLessons.length > 0))
           )
       });
 
       const parsed = extractAndParseJson(response.text);
       const nowTs = Date.now();
-      const normalizeLessonList = (arr: any[], half: "firstHalf" | "secondHalf") => {
-        if (!Array.isArray(arr)) return [];
-        const suffix = half === "firstHalf" ? "first" : "second";
-        return arr
-          .filter((item) => item && String(item.name || "").trim().length > 0)
-          .map((item, idx) => {
-            const name = String(item.name || "").trim();
-            const numMatch = name.match(/bài\s*(\d+[a-z]?)/i);
-            return {
-              id: `ai_ppct_${suffix}_${nowTs}_${idx}`,
-              lessonNumber: String(item.lessonNumber || (numMatch ? `Bài ${numMatch[1]}` : `Bài ${idx + 1}`)).trim(),
-              name,
-              topicId: `ai_topic_${suffix}_${idx}`,
-              topicName: String(item.topicName || (isMath ? "Chương chung" : "Chủ đề chung")).trim(),
-              periods: Math.max(1, Math.min(20, Math.round(Number(item.periods) || 1))),
-              selected: true,
-              halfGroup: half,
-              splitNote: String(item.splitNote || "").trim() || undefined,
-            };
-          });
+
+      const buildBadge = (r: { hk1First: number; hk1Second: number; hk2First: number; hk2Second: number }) => {
+        const labels: string[] = [];
+        if (r.hk1First > 0) labels.push(`Đầu HK I: ${r.hk1First}t`);
+        if (r.hk1Second > 0) labels.push(`Sau HK I: ${r.hk1Second}t`);
+        if (r.hk2First > 0) labels.push(`Đầu HK II: ${r.hk2First}t`);
+        if (r.hk2Second > 0) labels.push(`Sau HK II: ${r.hk2Second}t`);
+        return labels.length > 1 ? labels.join(" • ") : undefined;
       };
 
-      const firstHalfLessons = normalizeLessonList(parsed?.firstHalfLessons || [], "firstHalf");
-      const secondHalfLessons = isCuoiKy ? normalizeLessonList(parsed?.secondHalfLessons || [], "secondHalf") : [];
+      const fullYearLessons = Array.isArray(parsed?.fullYearLessons)
+        ? parsed.fullYearLessons
+            .filter((item: any) => item && String(item.name || "").trim().length > 0)
+            .map((item: any, idx: number) => {
+              const name = String(item.name || "").trim();
+              const numMatch = name.match(/bài\s*(\d+[a-z]?)/i);
+              return {
+                id: `ai_ppct_fy_${nowTs}_${idx}`,
+                lessonNumber: String(item.lessonNumber || (numMatch ? `Bài ${numMatch[1]}` : `Bài ${idx + 1}`)).trim(),
+                name,
+                topicId: `ai_topic_${idx}`,
+                topicName: String(item.topicName || (isMath ? "Chương chung" : "Chủ đề chung")).trim(),
+                hk1First: Math.max(0, Math.min(20, Math.round(Number(item.hk1First) || 0))),
+                hk1Second: Math.max(0, Math.min(20, Math.round(Number(item.hk1Second) || 0))),
+                hk2First: Math.max(0, Math.min(20, Math.round(Number(item.hk2First) || 0))),
+                hk2Second: Math.max(0, Math.min(20, Math.round(Number(item.hk2Second) || 0))),
+              };
+            })
+            .filter((item: any) => item.hk1First + item.hk1Second + item.hk2First + item.hk2Second > 0)
+        : [];
+
+      let firstHalfLessons: any[] = [];
+      let secondHalfLessons: any[] = [];
+
+      if (fullYearLessons.length > 0) {
+        fullYearLessons.forEach((row: any, idx: number) => {
+          const pFirst = isHk2 ? row.hk2First : row.hk1First;
+          const pSecond = isHk2 ? row.hk2Second : row.hk1Second;
+          const badge = buildBadge(row);
+          if (pFirst > 0) {
+            firstHalfLessons.push({
+              id: `${row.id}_first`,
+              lessonNumber: row.lessonNumber,
+              name: row.name,
+              topicId: row.topicId,
+              topicName: row.topicName,
+              periods: pFirst,
+              selected: true,
+              halfGroup: "firstHalf",
+              splitNote: badge,
+            });
+          }
+          if (isCuoiKy && pSecond > 0) {
+            secondHalfLessons.push({
+              id: `${row.id}_second`,
+              lessonNumber: row.lessonNumber,
+              name: row.name,
+              topicId: row.topicId,
+              topicName: row.topicName,
+              periods: pSecond,
+              selected: true,
+              halfGroup: "secondHalf",
+              splitNote: badge,
+            });
+          }
+        });
+      } else {
+        const normalizeLessonList = (arr: any[], half: "firstHalf" | "secondHalf") => {
+          if (!Array.isArray(arr)) return [];
+          const suffix = half === "firstHalf" ? "first" : "second";
+          return arr
+            .filter((item) => item && String(item.name || "").trim().length > 0)
+            .map((item, idx) => {
+              const name = String(item.name || "").trim();
+              const numMatch = name.match(/bài\s*(\d+[a-z]?)/i);
+              return {
+                id: `ai_ppct_${suffix}_${nowTs}_${idx}`,
+                lessonNumber: String(item.lessonNumber || (numMatch ? `Bài ${numMatch[1]}` : `Bài ${idx + 1}`)).trim(),
+                name,
+                topicId: `ai_topic_${suffix}_${idx}`,
+                topicName: String(item.topicName || (isMath ? "Chương chung" : "Chủ đề chung")).trim(),
+                periods: Math.max(1, Math.min(20, Math.round(Number(item.periods) || 1))),
+                selected: true,
+                halfGroup: half,
+                splitNote: String(item.splitNote || "").trim() || undefined,
+              };
+            });
+        };
+        firstHalfLessons = normalizeLessonList(parsed?.firstHalfLessons || [], "firstHalf");
+        secondHalfLessons = isCuoiKy ? normalizeLessonList(parsed?.secondHalfLessons || [], "secondHalf") : [];
+      }
 
       return res.json({
         success: true,
-        summary: parsed?.summary || `Đã quét thành công ${firstHalfLessons.length + secondHalfLessons.length} mục bài học từ PPCT.`,
+        summary: parsed?.summary || `Đã quét thành công ${fullYearLessons.length || (firstHalfLessons.length + secondHalfLessons.length)} bài học từ PPCT.`,
         detectedSubject: parsed?.detectedSubject || subject,
         detectedGrade: String(parsed?.detectedGrade || grade),
+        fullYearLessons,
         firstHalfLessons,
         secondHalfLessons,
       });
@@ -1748,18 +1875,22 @@ Hãy trả về DUY NHẤT JSON theo đúng cấu trúc:
             customScopePrompt += `- ${l.name} (${l.topicName}) — Số tiết dạy: ${l.periods || 2} tiết${note} (halfGroup: "firstHalf")\n`;
           });
         } else {
-          customScopePrompt += `1. PHẦN NỬA ĐẦU HỌC KỲ (MỨC 30% THỜI LƯỢNG - BẮT BUỘC ĐẶT LÊN TRƯỚC VÀ ĐÁNH DẤU halfGroup="firstHalf"):\n`;
+          const totalFirstInScope = (scopeConfig.firstHalfLessons || []).length;
+          const teacherPickedSubsetFirst = totalFirstInScope > selectedFirst.length && selectedFirst.length > 0;
+          customScopePrompt += teacherPickedSubsetFirst
+            ? `1. PHẦN NỬA ĐẦU HỌC KỲ (MỨC 30% = ĐÚNG 3,00 ĐIỂM — Giáo viên đã chọn lọc sẵn các bài bên dưới, BẮT BUỘC đặt lên trước và đánh dấu halfGroup="firstHalf"):\n`
+            : `1. PHẦN NỬA ĐẦU HỌC KỲ (MỨC 30% = ĐÚNG 3,00 ĐIỂM — KHÔNG BẮT BUỘC LẤY HẾT TẤT CẢ CÁC BÀI; được chọn linh hoạt bất kỳ bài trọng tâm nào trong danh sách sau, đặt lên trước và đánh dấu halfGroup="firstHalf"):\n`;
           selectedFirst.forEach((l: any) => {
             const note = l.splitNote ? ` [${l.splitNote}]` : "";
             customScopePrompt += `- ${l.name} (${l.topicName}) — Số tiết dạy: ${l.periods || 2} tiết${note} (halfGroup: "firstHalf")\n`;
           });
-          customScopePrompt += `2. PHẦN NỬA CUỐI HỌC KỲ (MỨC 70% THỜI LƯỢNG - BẮT BUỘC ĐẶT LIỀN SAU PHẦN NỬA ĐẦU VÀ ĐÁNH DẤU halfGroup="secondHalf"):\n`;
+          customScopePrompt += `2. PHẦN NỬA CUỐI HỌC KỲ (MỨC 70% = ĐÚNG 7,00 ĐIỂM — BẮT BUỘC GIỮ ĐỦ 100% TẤT CẢ CÁC BÀI, ĐẶT LIỀN SAU PHẦN NỬA ĐẦU VÀ ĐÁNH DẤU halfGroup="secondHalf"):\n`;
           selectedSecond.forEach((l: any) => {
             const note = l.splitNote ? ` [${l.splitNote}]` : "";
             customScopePrompt += `- ${l.name} (${l.topicName}) — Số tiết dạy: ${l.periods || 2} tiết${note} (halfGroup: "secondHalf")\n`;
           });
           if (splitLessonKeys.size > 0) {
-            customScopePrompt += `\n★ LƯU Ý BÀI HỌC CHIA TIẾT 2 NỬA KỲ: Có bài học xuất hiện ở CẢ Nửa đầu kỳ và Nửa sau kỳ (ví dụ chia 1 tiết nửa đầu + 2 tiết nửa sau). BẮT BUỘC xuất 2 DÒNG RIÊNG BIỆT trong mảng "matrix": 1 dòng nằm trong nhóm halfGroup="firstHalf" với đúng số tiết nửa đầu (có thể ghi chú "(phần nửa đầu)" nếu cần), và 1 dòng nằm trong nhóm halfGroup="secondHalf" với đúng số tiết nửa sau. TUYỆT ĐỐI KHÔNG gộp 2 dòng đó thành 1, và luôn sắp xếp TẤT CẢ các dòng halfGroup="firstHalf" liên tiếp nhau trước rồi mới đến TẤT CẢ các dòng halfGroup="secondHalf".\n`;
+            customScopePrompt += `\n★ LƯU Ý BÀI HỌC CHIA TIẾT 2 NỬA KỲ: Nếu một bài học xuất hiện ở cả 2 nửa (nửa đầu kỳ và nửa sau kỳ), phải tách thành 2 dòng riêng biệt với đúng halfGroup ("firstHalf" trước, "secondHalf" sau), tuyệt đối không gộp chung.\n`;
           }
         }
         if (quickNotes) {
@@ -1792,8 +1923,14 @@ ${isMath ? `* MÔN TOÁN:
 QUY TẮC CẦN TUÂN THỦ:
 1. Cột "topic": Tên chuẩn của ${isMath ? "Chương" : "Chủ đề"}.
 2. Cột "content": Tên đầy đủ từng Bài học (không gộp bài, viết rõ "Bài 1. Tên bài").
-3. Mọi bài học có trong ma trận BẮT BUỘC có ít nhất 1 câu hỏi ở các cột nhận thức.
-4. Với đề Cuối kỳ: xếp TOÀN BỘ các dòng halfGroup="firstHalf" (30%) đứng liên tiếp phía trên, sau đó mới đến TOÀN BỘ các dòng halfGroup="secondHalf" (70%) phía dưới.
+3. ${
+  isCuoiKy
+    ? `PHẠM VI BÀI HỌC ĐỀ CUỐI KỲ:
+   - Nửa đầu học kỳ (halfGroup="firstHalf", 30% = ĐÚNG 3.00 điểm): KHÔNG bắt buộc phải lấy đủ tất cả các bài học nửa đầu; có thể chọn linh hoạt các bài kiến thức trọng tâm/bất kỳ bài phù hợp nào (nếu giáo viên đã tự lọc chọn sẵn vài bài cụ thể thì bám sát các bài đó) miễn tổng điểm nhóm nửa đầu đạt ĐÚNG 3.00 điểm (30%).
+   - Nửa cuối học kỳ (halfGroup="secondHalf", 70% = ĐÚNG 7.00 điểm): BẮT BUỘC GIỮ ĐỦ 100% TẤT CẢ CÁC BÀI HỌC nửa cuối kỳ (tuyệt đối KHÔNG bỏ sót bất kỳ bài nào ở nửa cuối học kỳ). Mọi bài đã đưa vào ma trận PHẢI có ít nhất 1 câu hỏi (tổng điểm >= 0.25).`
+    : `BẮT BUỘC GIỮ ĐỦ 100% TẤT CẢ CÁC BÀI HỌC trong phạm vi đã chỉ định (tuyệt đối KHÔNG bỏ sót bài nào). Mọi bài học trong ma trận PHẢI có ít nhất 1 câu hỏi (tổng điểm >= 0.25).`
+}
+4. Với đề Cuối kỳ: xếp TOÀN BỘ các dòng halfGroup="firstHalf" (30% = ĐÚNG 3.00 điểm) đứng liên tiếp phía trên, sau đó mới đến TOÀN BỘ các dòng halfGroup="secondHalf" (70% = ĐÚNG 7.00 điểm) phía dưới. Tổng điểm mỗi bài tương thích tỉ lệ thuận với số tiết dạy trong từng nửa kỳ.
 
 Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
 {
@@ -1843,6 +1980,7 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
       userApiKeys,
       userCode,
       parts,
+      taskComplexity: "light",
       config: {
         responseMimeType: "application/json",
         temperature: 0.2,
@@ -1871,34 +2009,55 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
       : { ...rawParsed, matrix: matrixArr };
 
     if (parsedData.matrix && Array.isArray(parsedData.matrix)) {
-      const isCuoiHk1 = period && (period.includes("Cuối kì I") || period.includes("Cuối HK I") || period.includes("Cuối kỳ I") || period.includes("Cuối HK1"));
-      const customLessonList: { idx: number; nameLower: string; lessonNum: string | null; halfGroup: "firstHalf" | "secondHalf"; periods: number }[] = [];
+      const isCuoiHk1 = Boolean(
+        period &&
+          /cuối.*(k[ỳì]|hk)\s*(i\b|1\b)/i.test(period) &&
+          !/(ii|2)/i.test(period)
+      );
+      const customLessonList: {
+        idx: number;
+        topicName: string;
+        name: string;
+        nameLower: string;
+        lessonNum: string | null;
+        halfGroup: "firstHalf" | "secondHalf";
+        periods: number;
+        splitNote?: string;
+      }[] = [];
 
-      if (scopeConfig && scopeConfig.firstHalfLessons) {
-        scopeConfig.firstHalfLessons.filter((l: any) => l.selected).forEach((l: any) => {
-          customLessonList.push({
-            idx: customLessonList.length,
-            nameLower: String(l.name || "").toLowerCase().trim(),
-            lessonNum: extractLessonNum(l.lessonNumber || l.name || ""),
-            halfGroup: "firstHalf",
-            periods: l.periods || 2
+      const pushSelectedLessons = (list: any[], half: "firstHalf" | "secondHalf") => {
+        if (!Array.isArray(list)) return;
+        list
+          .filter((l: any) => l && l.selected)
+          .forEach((l: any) => {
+            if (scopeConfig?.mode !== "custom") {
+              const t = String(l.topicName || "").toLowerCase();
+              if (isMath ? t.includes("chủ đề") : t.includes("chương")) return;
+            }
+            customLessonList.push({
+              idx: customLessonList.length,
+              topicName: String(l.topicName || (isMath ? "Chương I" : "Chủ đề 1")).trim(),
+              name: String(l.name || "").trim(),
+              nameLower: String(l.name || "").toLowerCase().trim(),
+              lessonNum: extractLessonNum(l.lessonNumber || l.name || ""),
+              halfGroup: half,
+              periods: Number(l.periods) || 2,
+              splitNote: l.splitNote ? String(l.splitNote).trim() : undefined,
+            });
           });
-        });
-      }
-      if (scopeConfig && scopeConfig.secondHalfLessons) {
-        scopeConfig.secondHalfLessons.filter((l: any) => l.selected).forEach((l: any) => {
-          customLessonList.push({
-            idx: customLessonList.length,
-            nameLower: String(l.name || "").toLowerCase().trim(),
-            lessonNum: extractLessonNum(l.lessonNumber || l.name || ""),
-            halfGroup: "secondHalf",
-            periods: l.periods || 2
-          });
-        });
+      };
+
+      if (scopeConfig) {
+        pushSelectedLessons(scopeConfig.firstHalfLessons, "firstHalf");
+        if (isCuoiKy) {
+          pushSelectedLessons(scopeConfig.secondHalfLessons, "secondHalf");
+        }
       }
 
-      // Track matched config entries so a lesson split across BOTH halves matches firstHalf first and secondHalf second!
+      // Track matched config entries so a lesson split across BOTH halves matches firstHalf first and secondHalf second,
+      // AND guarantee ZERO selected lessons from scopeConfig are ever dropped by AI!
       const usedCustomIndices = new Set<number>();
+      const matchedRowByCustomIdx = new Map<number, any>();
 
       parsedData.matrix = parsedData.matrix.map((row: any) => {
         let halfGroup = row.halfGroup;
@@ -1908,7 +2067,14 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
         const rowLessonNum = extractLessonNum(contentStr);
 
         const isSameLesson = (item: typeof customLessonList[number]) => {
-          if (rowLessonNum && item.lessonNum && rowLessonNum === item.lessonNum) return true;
+          if (rowLessonNum && item.lessonNum) {
+            if (rowLessonNum === item.lessonNum) return true;
+            // Allow "8" to match "8a" only if name shares words
+            if (rowLessonNum.replace(/[a-z]+$/i, "") === item.lessonNum.replace(/[a-z]+$/i, "")) {
+              const cleanItem = item.nameLower.replace(/^bài\s*\d+[a-z]?[\.\:\-\s]*/i, "").trim();
+              if (cleanItem.length > 5 && contentStr.includes(cleanItem.slice(0, 12))) return true;
+            }
+          }
           if (item.nameLower && item.nameLower.length > 6 && (contentStr.includes(item.nameLower) || item.nameLower.includes(contentStr))) return true;
           return false;
         };
@@ -1917,20 +2083,17 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
         let matchedCustom: typeof customLessonList[number] | undefined;
 
         if (matchingCandidates.length === 1) {
-          matchedCustom = matchingCandidates[0];
-        } else if (matchingCandidates.length > 1) {
-          // Split lesson (exists in both firstHalf and secondHalf)!
-          // 1. Prefer unused entry matching row.halfGroup explicitly
-          if (row.halfGroup === "firstHalf" || row.halfGroup === "secondHalf") {
-            matchedCustom =
-              matchingCandidates.find((c) => c.halfGroup === row.halfGroup && !usedCustomIndices.has(c.idx)) ||
-              matchingCandidates.find((c) => c.halfGroup === row.halfGroup);
+          if (!usedCustomIndices.has(matchingCandidates[0].idx)) {
+            matchedCustom = matchingCandidates[0];
           }
-          // 2. Fallback: take next unused entry in order (firstHalf first, then secondHalf)
+        } else if (matchingCandidates.length > 1) {
+          if (row.halfGroup === "firstHalf" || row.halfGroup === "secondHalf") {
+            matchedCustom = matchingCandidates.find(
+              (c) => c.halfGroup === row.halfGroup && !usedCustomIndices.has(c.idx)
+            );
+          }
           if (!matchedCustom) {
-            matchedCustom =
-              matchingCandidates.find((c) => !usedCustomIndices.has(c.idx)) ||
-              matchingCandidates[0];
+            matchedCustom = matchingCandidates.find((c) => !usedCustomIndices.has(c.idx));
           }
         }
 
@@ -1940,36 +2103,141 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
           if (matchedCustom.periods) periods = matchedCustom.periods;
         }
 
-        if (!halfGroup && isCuoiHk1 && !isMath) {
-          const num = rowLessonNum ? Number(rowLessonNum) : NaN;
-          if (String(grade) === "8") {
-            if ((!isNaN(num) && num <= 4) || /chủ đề\s*[123]\b/.test(topicStr)) {
-              halfGroup = "firstHalf";
-            } else if ((!isNaN(num) && num >= 5) || /chủ đề\s*[4-9]\b/.test(topicStr)) {
-              halfGroup = "secondHalf";
+        if (!halfGroup && isCuoiKy && !isMath) {
+          const num = rowLessonNum ? Number(rowLessonNum.replace(/[a-z]+$/i, "")) : NaN;
+          if (isCuoiHk1) {
+            if (String(grade) === "8" || String(grade) === "9") {
+              if (!isNaN(num)) {
+                halfGroup = num <= 4 ? "firstHalf" : "secondHalf";
+              } else if (/chủ đề\s*[123]\b/.test(topicStr)) {
+                halfGroup = "firstHalf";
+              } else if (/chủ đề\s*[4-9]\b/.test(topicStr)) {
+                halfGroup = "secondHalf";
+              }
+            } else if (String(grade) === "7") {
+              if (!isNaN(num)) {
+                halfGroup = num <= 5 ? "firstHalf" : "secondHalf";
+              } else if (/chủ đề\s*[123]\b/.test(topicStr)) {
+                halfGroup = "firstHalf";
+              } else {
+                halfGroup = "secondHalf";
+              }
+            } else if (String(grade) === "6") {
+              if (!isNaN(num)) {
+                halfGroup = num <= 5 ? "firstHalf" : "secondHalf";
+              } else if (/chủ đề\s*[12]\b/.test(topicStr)) {
+                halfGroup = "firstHalf";
+              } else {
+                halfGroup = "secondHalf";
+              }
             }
-          } else if (String(grade) === "7") {
-            if ((!isNaN(num) && num <= 4) || /chủ đề\s*[123]\b/.test(topicStr)) {
-              halfGroup = "firstHalf";
-            } else {
-              halfGroup = "secondHalf";
-            }
-          } else if (String(grade) === "6") {
-            if ((!isNaN(num) && num <= 5) || /chủ đề\s*[12]\b/.test(topicStr)) {
-              halfGroup = "firstHalf";
-            } else {
-              halfGroup = "secondHalf";
-            }
+          } else if (!isNaN(num)) {
+            halfGroup = num <= 13 ? "firstHalf" : "secondHalf";
           }
         }
 
-        return {
+        const normalizedRow = {
           ...row,
           periods: periods || row.periods || 2,
           halfGroup: halfGroup || row.halfGroup,
-          topic: cleanTopicString(row.topic, String(grade), subject)
+          topic: cleanTopicString(matchedCustom?.topicName || row.topic, String(grade), subject),
+          content: matchedCustom
+            ? (row.content && String(row.content).trim().length >= matchedCustom.name.length ? row.content : matchedCustom.name)
+            : row.content
         };
+
+        if (matchedCustom) {
+          matchedRowByCustomIdx.set(matchedCustom.idx, normalizedRow);
+        }
+        return normalizedRow;
       });
+
+      // Reconstruct matrix in exact PPCT order:
+      // - For Midterm (!isCuoiKy) or Final Exam secondHalf (70%): ZERO-DROP GUARANTEE (never drop any selected lesson).
+      // - For Final Exam firstHalf (30%): flexible selection — NOT mandatory to include every first-half lesson
+      //   unless the teacher explicitly narrowed down the firstHalf checkbox list.
+      if (customLessonList.length > 0) {
+        const rowHasQuestions = (r: any) =>
+          (Number(r?.mcq_nb) || 0) +
+            (Number(r?.mcq_th) || 0) +
+            (Number(r?.mcq_vd) || 0) +
+            (Number(r?.tf_nb) || 0) +
+            (Number(r?.tf_th) || 0) +
+            (Number(r?.tf_vd) || 0) +
+            (Number(r?.sa_nb) || 0) +
+            (Number(r?.sa_th) || 0) +
+            (Number(r?.sa_vd) || 0) +
+            (Number(r?.tl_nb) || 0) +
+            (Number(r?.tl_th) || 0) +
+            (Number(r?.tl_vd) || 0) >
+          0;
+
+        const firstItems = customLessonList.filter((i) => i.halfGroup === "firstHalf");
+        const totalFirstInScope = Array.isArray(scopeConfig?.firstHalfLessons)
+          ? scopeConfig.firstHalfLessons.length
+          : firstItems.length;
+        const teacherNarrowedFirstHalf =
+          isCuoiKy && firstItems.length > 0 && firstItems.length < totalFirstInScope;
+
+        const matchedFirstItems = firstItems.filter((i) => matchedRowByCustomIdx.has(i.idx));
+        const nonZeroFirstItems = matchedFirstItems.filter((i) =>
+          rowHasQuestions(matchedRowByCustomIdx.get(i.idx))
+        );
+
+        let selectedFirstSet: Set<number> | null = null;
+        if (isCuoiKy && !teacherNarrowedFirstHalf) {
+          if (nonZeroFirstItems.length > 0) {
+            selectedFirstSet = new Set(nonZeroFirstItems.map((i) => i.idx));
+          } else if (matchedFirstItems.length > 0) {
+            selectedFirstSet = new Set(matchedFirstItems.map((i) => i.idx));
+          }
+        }
+
+        const reconstructed: any[] = [];
+        for (const item of customLessonList) {
+          if (
+            isCuoiKy &&
+            item.halfGroup === "firstHalf" &&
+            selectedFirstSet &&
+            !selectedFirstSet.has(item.idx)
+          ) {
+            continue;
+          }
+          const existing = matchedRowByCustomIdx.get(item.idx);
+          if (existing) {
+            reconstructed.push(existing);
+          } else {
+            const labelContent =
+              item.splitNote && !item.nameLower.includes(item.splitNote.toLowerCase())
+                ? `${item.name} (${item.splitNote})`
+                : item.name;
+            reconstructed.push({
+              topic: cleanTopicString(item.topicName, String(grade), subject),
+              content: labelContent,
+              halfGroup: item.halfGroup,
+              periods: item.periods || 2,
+              percentage: 0,
+              mcq_nb: 0,
+              mcq_th: 0,
+              mcq_vd: 0,
+              tf_nb: 0,
+              tf_th: 0,
+              tf_vd: 0,
+              ...(isMath ? { sa_nb: 0, sa_th: 0, sa_vd: 0 } : {}),
+              tl_nb: 0,
+              tl_th: 0,
+              tl_vd: 0,
+              total_nb: 0,
+              total_th: 0,
+              total_vd: 0,
+              totalPoints: 0,
+            });
+          }
+        }
+        if (reconstructed.length > 0) {
+          parsedData.matrix = reconstructed;
+        }
+      }
 
       // Guarantee contiguous halfGroup for ANY final exam (HK I and HK II):
       // stably group all firstHalf rows first, followed by all secondHalf rows!
@@ -1983,8 +2251,17 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
         }
       }
 
-      parsedData.matrix = normalizeMatrixPercentagesBackend(parsedData.matrix, isCuoiKy);
-      normalizeMatrixAndSpecCounts(parsedData.matrix, [], subject, String(grade), period);
+      if (isMath) {
+        parsedData.matrix = normalizeMatrixPercentagesBackend(parsedData.matrix, isCuoiKy);
+        normalizeMatrixAndSpecCounts(parsedData.matrix, [], subject, String(grade), period);
+      } else {
+        parsedData.matrix = normalizeMatrixPercentages(parsedData.matrix, isCuoiKy, {
+          subject,
+          grade: String(grade),
+          period,
+          isTin6GK1: isTinHoc6GiuaKy1(subject, String(grade), period),
+        });
+      }
     }
 
     if (parsedData.endContent) {
@@ -2069,6 +2346,7 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
       userApiKeys,
       userCode,
       parts,
+      taskComplexity: "light",
       config: {
         responseMimeType: "application/json",
         temperature: 0.2,
@@ -2193,7 +2471,7 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
     }
   });
   // Deterministic post-processor to guarantee 100% equal distribution of A, B, C, D answers
-  function balanceMcqQuestions(mcqList: any[], seedCode: string = "101"): any[] {
+  function balanceMcqQuestions(mcqList: any[], seedCode: string = "001"): any[] {
     if (!Array.isArray(mcqList) || mcqList.length === 0) return [];
     const LETTERS = ["A", "B", "C", "D"];
     const n = mcqList.length;
@@ -2203,7 +2481,7 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
     for (let i = 0; i < baseCount; i++) {
       targetPool.push("A", "B", "C", "D");
     }
-    const seedNum = Array.from(String(seedCode || "101")).reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+    const seedNum = Array.from(String(seedCode || "001")).reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
     for (let r = 0; r < rem; r++) {
       targetPool.push(LETTERS[(seedNum + r) % 4]);
     }
@@ -2275,7 +2553,7 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
   }
 
   // Deterministic post-processor to diversify True/False statement orders across questions while keeping 2 True & 2 False
-  function balanceTfQuestions(tfList: any[], seedCode: string = "101", isMath: boolean = false): any[] {
+  function balanceTfQuestions(tfList: any[], seedCode: string = "001", isMath: boolean = false): any[] {
     if (!Array.isArray(tfList) || tfList.length === 0) return [];
     const TF_PATTERNS = [
       [true, false, false, true],
@@ -2285,13 +2563,13 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
       [true, false, true, false],
       [false, true, false, true]
     ];
-    const seedNum = Array.from(String(seedCode || "101")).reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+    const seedNum = Array.from(String(seedCode || "001")).reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
     const stmtIds = ["a", "b", "c", "d"];
 
     return tfList.map((q: any, idx: number) => {
       const rawStmts = Array.isArray(q.statements) ? q.statements : [];
       if (rawStmts.length !== 4) {
-        return { ...q, id: 13 + idx };
+        return { ...q, id: idx + 1 };
       }
       const trueStmts = rawStmts.filter((s: any) => Boolean(s.isTrue));
       const falseStmts = rawStmts.filter((s: any) => !s.isTrue);
@@ -2311,14 +2589,14 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
         });
         return {
           ...q,
-          id: 13 + idx,
+          id: idx + 1,
           statements: reordered
         };
       }
 
       return {
         ...q,
-        id: 13 + idx,
+        id: idx + 1,
         statements: rawStmts.map((s: any, sIdx: number) => ({
           id: stmtIds[sIdx] || s.id,
           text: String(s?.text || "").replace(/^[a-dA-D][\.\)\:\-]\s*/, "").trim(),
@@ -2440,7 +2718,7 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
     grade,
     period,
     examFormat = "Tự luận",
-    examCode = "101",
+    examCode = "001",
     matrix,
     specification: rawSpecification,
     existingMcq,
@@ -2451,7 +2729,7 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
     userCode
   }: any) {
     const isMath = subject.toLowerCase().trim().includes("toán");
-    const { mcqPlan, saPlan, appliedPlan, syncedSpec: specification } = extractMatrixQuestionPlan(
+    const { mcqPlan, tfPlan, saPlan, appliedPlan, syncedSpec: specification } = extractMatrixQuestionPlan(
       matrix,
       rawSpecification,
       subject,
@@ -2472,25 +2750,14 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
 
     // Build explicit question-by-question assignment plan from matrix to prevent duplicate/similar questions and prevent lesson drift across variants
     const mcqAllocationLines: string[] = mcqPlan.map(
-      (item, idx) =>
+      (item) =>
         `- Câu ${item.id}: BẮT BUỘC thuộc "${item.content}" (${item.topic}) — Mức độ ${item.level.toUpperCase()} (Yêu cầu cần đạt: ${item.desc.replace(/\r?\n/g, " ")}; tuyệt đối không trùng ý với câu khác).`
     );
 
-    const tfAllocationLines: string[] = [];
-    if (Array.isArray(matrix)) {
-      const tfRows = matrix.filter(
-        (r: any) => (Number(r.tf_nb) || 0) + (Number(r.tf_th) || 0) + (Number(r.tf_vd) || 0) > 0
-      );
-      const targetTfCount = isMath ? 2 : 4;
-      for (let t = 0; t < targetTfCount; t++) {
-        const r = tfRows[t % Math.max(1, tfRows.length)] || matrix[t % Math.max(1, matrix.length)];
-        if (r) {
-          tfAllocationLines.push(
-            `- Câu ${13 + t}: BẮT BUỘC thuộc bài "${r.content || r.topic}" (${r.topic || ""}) — Xây dựng 1 tình huống thực tiễn riêng biệt, 4 ý a, b, c, d kiểm tra 4 khía cạnh hoàn toàn khác nhau của bài học (2 ý Nhận biết, 2 ý Thông hiểu).`
-          );
-        }
-      }
-    }
+    const tfAllocationLines: string[] = tfPlan.map(
+      (item) =>
+        `- Câu ${item.id}: BẮT BUỘC thuộc chính xác bài "${item.content}" (${item.topic}) — Xây dựng 1 tình huống thực tiễn riêng biệt, 4 ý a, b, c, d kiểm tra 4 khía cạnh hoàn toàn khác nhau của bài học (${item.nbCount} ý Nhận biết, ${item.thCount} ý Thông hiểu; yêu cầu cần đạt: ${item.desc.replace(/\r?\n/g, " ")}). TUYỆT ĐỐI KHÔNG ra lệch sang bài học khác!`
+    );
 
     const saAllocationLines: string[] = saPlan.map(
       (item) =>
@@ -2571,7 +2838,7 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
           : "";
 
       partPrompt = `Bạn là AI Chuyên gia Khảo thí môn ${subject} cấp THCS (GDPT 2018).
-Nhiệm vụ: Biên soạn duy nhất PHẦN 2: TRẮC NGHIỆM ĐÚNG - SAI (${isMath ? "02 CÂU HỎI LỚN (Câu 13, Câu 14)" : "04 CÂU HỎI LỚN (Câu 13, Câu 14, Câu 15, Câu 16)"}) cho Mã đề ${examCode} môn ${subject} ${grade} (${period}).
+Nhiệm vụ: Biên soạn duy nhất PHẦN 2: TRẮC NGHIỆM ĐÚNG - SAI (${isMath ? "02 CÂU HỎI LỚN (Câu 1, Câu 2)" : "04 CÂU HỎI LỚN (Câu 1, Câu 2, Câu 3, Câu 4)"}) cho Mã đề ${examCode} môn ${subject} ${grade} (${period}).
 ${specialVerificationRulesBlock}
 LƯU Ý BẮT BUỘC:
 1. Dựa sát 100% vào Bảng đặc tả và Ma trận.
@@ -2589,9 +2856,9 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
 {
   "tf": [
     {
-      "id": 13,
-      "lesson": "Bài X. Tên bài học",
-      "question": "Bối cảnh/Thân câu hỏi lớn 13",
+      "id": 1,
+      "lesson": "${tfPlan[0]?.content || "Bài X. Tên bài học"}",
+      "question": "Bối cảnh/Thân câu hỏi lớn 1",
       "statements": [
         { "id": "a", "text": "Phát biểu a", "isTrue": true },
         { "id": "b", "text": "Phát biểu b", "isTrue": false },
@@ -2609,7 +2876,7 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
         return { shortAnswer: [] };
       }
       partPrompt = `Bạn là AI Chuyên gia Khảo thí môn ${subject} cấp THCS (GDPT 2018).
-Nhiệm vụ: Biên soạn duy nhất PHẦN 3: TRẮC NGHIỆM TRẢ LỜI NGẮN (04 CÂU HỎI, từ Câu 15 đến Câu 18) cho Mã đề ${examCode} môn ${subject} ${grade} (${period}).
+Nhiệm vụ: Biên soạn duy nhất PHẦN 3: TRẮC NGHIỆM TRẢ LỜI NGẮN (04 CÂU HỎI, từ Câu 1 đến Câu 4) cho Mã đề ${examCode} môn ${subject} ${grade} (${period}).
 ${specialVerificationRulesBlock}
 LƯU Ý BẮT BUỘC:
 1. Dựa sát 100% vào Bảng đặc tả và Ma trận.
@@ -2626,9 +2893,9 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
 {
   "shortAnswer": [
     {
-      "id": 15,
-      "lesson": "Bài X. Tên bài học",
-      "question": "Nội dung câu hỏi 15",
+      "id": 1,
+      "lesson": "${saPlan[0]?.content || "Bài X. Tên bài học"}",
+      "question": "Nội dung câu hỏi 1",
       "answer": "120",
       "unit": "cm2",
       "explanation": "Hướng dẫn tính toán",
@@ -2640,12 +2907,33 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
 }`;
     } else if (partName === "part4" || partName === "applied") {
       const isPracticeFormat = (examFormat || "").toLowerCase().includes("thực hành");
+      const isInformaticsPractice = isPracticeFormat && !isMath;
 
       const formatRules = isPracticeFormat
         ? `4. QUY TẮC BẮT BUỘC THEO HÌNH THỨC THỰC HÀNH MÁY TÍNH:
    - Giáo viên đã cấu hình hình thức: THỰC HÀNH MÁY TÍNH.
-   - TOÀN BỘ 03 CÂU LÀ CÁC BÀI TẬP THỰC HÀNH THAO TÁC TRÊN PHÒNG MÁY: Yêu cầu học sinh thực hành thao tác phần mềm trên máy tính cụ thể, rõ ràng, chi tiết từng bước (ví dụ: tạo cấu trúc thư mục/tệp, khởi động Scratch lập trình kịch bản theo yêu cầu, căn lề/soạn thảo văn bản Word, nhập công thức tính toán/định dạng trong Excel).
-   - Tuyệt đối không ra đề chung chung mập mờ để học sinh tự suy đoán.`
+   - TOÀN BỘ 03 CÂU LÀ CÁC BÀI TẬP THỰC HÀNH THAO TÁC TRÊN PHÒNG MÁY: Yêu cầu học sinh thực hành thao tác phần mềm trên máy tính cụ thể, rõ ràng, chi tiết từng bước (ví dụ: tạo cấu trúc thư mục/tệp, khởi động Scratch lập trình kịch bản theo yêu cầu, căn lề/soạn thảo văn bản Word và chèn hình ảnh, lập bảng tính và nhập công thức tính toán/định dạng trong Excel).
+   - Tuyệt đối không ra đề chung chung mập mờ để học sinh tự suy đoán.${
+     isInformaticsPractice
+       ? `
+5. HỖ TRỢ KẺ BẢNG BIỂU THỰC HÀNH (practiceTable) & MẪU MINH HỌA TRỰC QUAN (figureSvg) CHO TIN HỌC:
+   - NẾU CÂU HỎI LIÊN QUAN ĐẾN BẢNG TÍNH (Excel / Calc — nhập dữ liệu, tính tổng SUM, trung bình AVERAGE, MIN, MAX, IF, COUNTIF, định dạng bảng tính, lọc/sắp xếp, vẽ biểu đồ):
+     * BẮT BUỘC cung cấp trường "practiceTable" với "type": "spreadsheet", kèm "title" (tiêu đề bảng tính), "headers" (tiêu đề các cột, từ 4 đến 7 cột), "rows" (3 đến 5 dòng dữ liệu mẫu thực tế, ô cần học sinh lập công thức ghi dấu "?"), và "caption".
+     * QUY ƯỚC TỌA ĐỘ Ô EXCEL CHÍNH XÁC 100% (hệ thống tự kẻ chữ cái cột A, B, C... ở trên và số dòng 1, 2, 3... bên trái):
+       + Nếu "title" KHÁC rỗng: Dòng 1 là hàng tiêu đề gộp (A1:..1), Dòng 2 là hàng tiêu đề cột (headers), Dòng 3, 4, 5... là các dòng dữ liệu (rows).
+       + Nếu "title" rỗng "": Dòng 1 là hàng tiêu đề cột (headers), Dòng 2, 3, 4... là các dòng dữ liệu (rows).
+       + Mọi địa chỉ ô và công thức trong đề bài và đáp án (VD: =SUM(C3:E3), =AVERAGE(C3:E3), ô F3) PHẢI KHỚP TUYỆT ĐỐI với quy ước dòng/cột trên!
+   - NẾU CÂU HỎI LIÊN QUAN ĐẾN KẺ BẢNG BIỂU TRONG VĂN BẢN WORD (thời khóa biểu, bảng danh sách, bảng phân công, báo giá...):
+     * BẮT BUỘC cung cấp trường "practiceTable" với "type": "document", "title", "headers", "rows", "caption". (Hệ thống sẽ kẻ bảng biểu chuẩn Word không có cột A, B, C).
+   - NẾU CÂU HỎI LIÊN QUAN ĐẾN CHÈN HÌNH ẢNH VÀO VĂN BẢN WORD, ĐỊNH DẠNG TRANG/TỜ RƠI, TRÌNH CHIẾU POWERPOINT, SƠ ĐỒ TƯ DUY, CÂY THƯ MỤC HOẶC SƠ ĐỒ KHỐI:
+     * BẮT BUỘC đặt "hasFigure": true, cung cấp "figureDescription" (chú thích hình mẫu) và vẽ mã SVG sắc nét trong "figureSvg" với viewBox="0 0 360 200" width="360" height="200", nền trắng (#ffffff), nét đen/xanh rõ ràng, chữ tiếng Việt gọn gàng dễ đọc khi in A4 đen trắng.
+     * QUY TẮC VẼ SVG SƠ ĐỒ CHÍNH XÁC TUYỆT ĐỐI (KHÔNG ĐƯỢC LỖI ĐƯỜNG KẺ):
+       + LUÔN VẼ TẤT CẢ CÁC ĐƯỜNG NỐI (<line>, <path>) TRƯỚC (ngay sau <rect> nền trắng), SAU ĐÓ MỚI VẼ CÁC KHUNG HỘP (<rect>) VÀ CHỮ (<text>) ĐÈ LÊN TRÊN — tuyệt đối KHÔNG để đường nối cắt ngang qua chữ hoặc đâm vào bên trong khung hộp!
+       + Mọi khung hộp <rect> nút sơ đồ phải có màu nền đặc (VD: fill="#e0f2fe", "#dcfce7", "#fff7ed", "#f3e8ff", "#ffffff") và chữ căn giữa chính xác bằng text-anchor="middle" dominant-baseline="central" tại tâm (x + width/2, y + height/2).
+       + Tọa độ đầu-cuối (x1, y1, x2, y2) của đường nối phải nối chính xác vào mép ngoài (hoặc tâm phía dưới lớp hộp) của 2 khung tương ứng, cân đối thẳng hàng, không lệch tọa độ.
+   - Nếu câu hỏi KHÔNG cần bảng biểu thì đặt "practiceTable": null; nếu KHÔNG cần hình minh họa thì đặt "hasFigure": false và "figureSvg": "".`
+       : ""
+   }`
         : `4. QUY TẮC BẮT BUỘC THEO HÌNH THỨC TỰ LUẬN TRÊN GIẤY (LƯU Ý TỐI THƯỢNG):
    - Giáo viên đã cấu hình hình thức: TỰ LUẬN TRÊN GIẤY (BÀI TẬP VIẾT).
    - TOÀN BỘ 03 CÂU PHẢI LÀ BÀI TẬP TỰ LUẬN LÀM TRÊN GIẤY: Các bài tập tính toán dung lượng dữ liệu, phân tích biểu diễn thông tin, xây dựng thuật toán / vẽ sơ đồ khối, giải thích khái niệm, thiết kế cây thư mục/đường dẫn trên giấy hoặc xử lý tình huống thực tế bằng bài viết trên giấy thi.
@@ -2663,19 +2951,19 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
               null,
               2
             )}\nLƯU Ý SỐNG CÒN KHI SOẠN MÃ ĐỀ ${examCode}:
-- Câu ${isMath ? "19, 20, 21" : "17, 18, 19"} của Mã đề ${examCode} BẮT BUỘC PHẢI THUỘC ĐÚNG CÙNG BÀI HỌC như phân bổ của Ma trận và tương ứng 1-1 với Câu ${isMath ? "19, 20, 21" : "17, 18, 19"} của Mã đề ${refVariant.code}!
+- Câu 1, 2, 3 của Mã đề ${examCode} BẮT BUỘC PHẢI THUỘC ĐÚNG CÙNG BÀI HỌC như phân bổ của Ma trận và tương ứng 1-1 với Câu 1, 2, 3 của Mã đề ${refVariant.code}!
 - TUYỆT ĐỐI KHÔNG ĐƯỢC ĐỔI SANG BÀI HỌC KHÁC! Chỉ thay đổi tình huống/ngữ cảnh/số liệu tương đương trong cùng bài học đó và giữ nguyên tên thư mục gốc '${canonicalTinHocFolder || "TinHoc"}' nếu câu hỏi liên quan đến cây thư mục/đường dẫn.\n`
           : "";
 
       partPrompt = `Bạn là AI Chuyên gia Khảo thí môn ${subject} cấp THCS (GDPT 2018).
-Nhiệm vụ: Biên soạn duy nhất PHẦN B: CÂU HỎI ${isPracticeFormat ? "THỰC HÀNH TRÊN MÁY TÍNH" : "TỰ LUẬN"} (03 CÂU HỎI, ${isMath ? "Câu 19 đến Câu 21" : "Câu 17 đến Câu 19"}) cho Mã đề ${examCode} môn ${subject} ${grade} (${period}).
+Nhiệm vụ: Biên soạn duy nhất PHẦN B: CÂU HỎI ${isPracticeFormat ? "THỰC HÀNH TRÊN MÁY TÍNH" : "TỰ LUẬN"} (03 CÂU HỎI, từ Câu 1 đến Câu 3) cho Mã đề ${examCode} môn ${subject} ${grade} (${period}).
 ${specialVerificationRulesBlock}
 
 ★ PHÂN BỔ BẮT BUỘC TỪNG CÂU TỰ LUẬN THEO ĐÚNG MA TRẬN & ĐẶC TẢ (TUYỆT ĐỐI KHÔNG LỆCH BÀI):
 ${appliedAllocationLines.join("\n")}
 ${refAppliedBlock}
 LƯU Ý BẮT BUỘC:
-1. Từng câu hỏi (${isMath ? "Câu 19, Câu 20, Câu 21" : "Câu 17, Câu 18, Câu 19"}) PHẢI bám sát 100% đúng bài học đã chỉ định ở mục PHÂN BỔ BẮT BUỘC phía trên. Nếu Ma trận phân bổ câu Tự luận Vận dụng ở bài nào (ví dụ: Bài 5 - Ứng xử trên mạng), thì BẮT BUỘC câu đó phải ra đúng bài học đó!
+1. Từng câu hỏi (Câu 1, Câu 2, Câu 3) PHẢI bám sát 100% đúng bài học đã chỉ định ở mục PHÂN BỔ BẮT BUỘC phía trên. Nếu Ma trận phân bổ câu Tự luận Vận dụng ở bài nào (ví dụ: Bài 5 - Ứng xử trên mạng), thì BẮT BUỘC câu đó phải ra đúng bài học đó!
 2. Mỗi câu 1,0 điểm, kèm đáp án và thang điểm/rubric chi tiết đến 0,25đ hoặc 0,5đ.
 3. Lời giải và đáp án viết súc tích, đầy đủ ý chuẩn mực khoa học/sư phạm, đồng nhất 100% thuật ngữ và tên thư mục (dùng '${canonicalTinHocFolder || "TinHoc"}', tuyệt đối không dùng lệch sang 'TinHoc${grade}').
 4. ĐỊNH DẠNG XUỐNG DÒNG BẮT BUỘC: Nếu câu hỏi có nhiều yêu cầu/bước đánh số (1., 2., 3. hoặc a), b), c)), BẮT BUỘC dùng ký tự xuống dòng '\\n' ngay trước mỗi mục 1., 2., 3. hoặc a), b) (VD: "Em hãy thực hiện các thao tác sau:\\n1. Khởi động...\\n2. Truy cập..."), tuyệt đối không viết nối tiếp mục 1. ngay sau dấu hai chấm trên cùng một dòng!
@@ -2691,14 +2979,24 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
 {
   "applied": [
     {
-      "id": ${isMath ? 19 : 17},
+      "id": 1,
       "lesson": "${appliedPlan[0]?.content || "Bài học"}",
       "question": "Nội dung câu hỏi ${isPracticeFormat ? "thực hành máy tính" : "tự luận trên giấy"}",
       "answer": "Đáp án và lời giải chi tiết",
       "pointsBreakdown": [
         { "criteria": "Ý 1", "points": "0.5" },
         { "criteria": "Ý 2", "points": "0.5" }
-      ]${isMath ? `,
+      ]${isInformaticsPractice ? `,
+      "practiceTable": {
+        "type": "spreadsheet",
+        "title": "TIÊU ĐỀ BẢNG (hoặc để null cả practiceTable nếu câu không cần bảng)",
+        "headers": ["Cột 1", "Cột 2", "Cột 3"],
+        "rows": [["...", "...", "?"]],
+        "caption": "Chú thích ngắn cho bảng mẫu"
+      },
+      "hasFigure": false,
+      "figureSvg": "",
+      "figureDescription": ""` : isMath ? `,
       "hasFigure": false,
       "figureSvg": "",
       "figureDescription": ""` : ""}
@@ -2718,34 +3016,63 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
       userApiKeys,
       userCode,
       parts,
+      taskComplexity: "high",
       config: {
         responseMimeType: "application/json",
         temperature: 0.3,
-        maxOutputTokens: 8192,
+        maxOutputTokens: 16384,
       }
     });
 
     let parsed = extractAndParseJson(response.text);
     parsed = synchronizePartTerminology(parsed, canonicalTinHocFolder);
 
+    const cleanQuestionSvg = (q: any) =>
+      q && typeof q.figureSvg === "string" && q.figureSvg.includes("<svg")
+        ? { ...q, figureSvg: fixDiagramSvg(q.figureSvg) }
+        : q;
+
     if (parsed && Array.isArray(parsed.mcq)) {
-      parsed.mcq = parsed.mcq.map((q: any, idx: number) => ({
-        ...q,
-        lesson: mcqPlan[idx]?.content || q.lesson || ""
-      }));
+      parsed.mcq = parsed.mcq.map((q: any, idx: number) =>
+        cleanQuestionSvg({
+          ...q,
+          lesson: mcqPlan[idx]?.content || q.lesson || ""
+        })
+      );
       parsed.mcq = balanceMcqQuestions(parsed.mcq, examCode);
     }
     if (parsed && Array.isArray(parsed.tf)) {
-      parsed.tf = balanceTfQuestions(parsed.tf, examCode, isMath);
+      parsed.tf = balanceTfQuestions(
+        parsed.tf.map((q: any, idx: number) =>
+          cleanQuestionSvg({
+            ...q,
+            lesson: tfPlan[idx]?.content || q.lesson || "",
+            topic: tfPlan[idx]?.topic || q.topic || ""
+          })
+        ),
+        examCode,
+        isMath
+      );
+    }
+    if (parsed && Array.isArray(parsed.shortAnswer)) {
+      parsed.shortAnswer = parsed.shortAnswer.map((q: any, idx: number) =>
+        cleanQuestionSvg({
+          ...q,
+          id: idx + 1,
+          lesson: saPlan[idx]?.content || q.lesson || "",
+          topic: saPlan[idx]?.topic || q.topic || ""
+        })
+      );
     }
     if (parsed && Array.isArray(parsed.applied)) {
-      const startId = isMath ? 19 : 17;
-      parsed.applied = parsed.applied.map((q: any, idx: number) => ({
-        ...q,
-        id: startId + idx,
-        lesson: appliedPlan[idx]?.content || q.lesson || "",
-        topic: appliedPlan[idx]?.topic || q.topic || ""
-      }));
+      parsed.applied = parsed.applied.map((q: any, idx: number) =>
+        cleanQuestionSvg({
+          ...q,
+          id: idx + 1,
+          lesson: appliedPlan[idx]?.content || q.lesson || "",
+          topic: appliedPlan[idx]?.topic || q.topic || ""
+        })
+      );
     }
     return parsed;
   }
@@ -2762,7 +3089,7 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
         schoolYear = "2026 - 2027",
         matrix,
         specification,
-        examCode = "102",
+        examCode = "002",
         part,
         existingMcq,
         existingTf,
@@ -2966,23 +3293,42 @@ Schema JSON:
 }`;
       } else {
         const isPracticeQ = (examFormat || "").toLowerCase().includes("thực hành");
+        const isMathQ = (subject || "").toLowerCase().includes("toán");
+        const wantsVisualOrTable = !isMathQ && (
+          isPracticeQ ||
+          /bảng tính|excel|bảng biểu|kẻ bảng|chèn hình|chèn ảnh|văn bản|word|powerpoint|trình chiếu|sơ đồ|cây thư mục/i.test(customInstruction || "")
+        );
         typeSchemaPrompt = `Loại câu hỏi: VẬN DỤNG / ${isPracticeQ ? "THỰC HÀNH MÁY TÍNH" : "TỰ LUẬN TRÊN GIẤY"} (Câu ${questionId})
 Ràng buộc:
 - 01 bài tập/tình huống vận dụng thực tiễn phù hợp thời lượng và thang điểm 1,0 điểm.
 ${isPracticeQ 
-  ? "- Yêu cầu thao tác cụ thể trên phòng máy tính (tạo thư mục, soạn thảo, bảng tính, Scratch, Python...)." 
+  ? "- Yêu cầu thao tác cụ thể trên phòng máy tính (tạo thư mục, soạn thảo Word, chèn hình ảnh, lập bảng tính Excel, trình chiếu PowerPoint, Scratch, Python...)." 
   : "- Bài tập tự luận làm trên giấy (tính toán dung lượng, biểu diễn thông tin, thuật toán, sơ đồ khối, giải thích tình huống). TUYỆT ĐỐI KHÔNG yêu cầu thao tác phòng máy tính và CẤM TUYỆT ĐỐI ghi nhãn '(Lý thuyết)' hay '(Thực hành)'."}
+- Nếu câu hỏi có nhiều yêu cầu/bước đánh số (1., 2., 3. hoặc a), b), c)), BẮT BUỘC dùng ký tự xuống dòng '\\n' ngay trước mỗi mục.
 - Hướng dẫn giải chi tiết, rõ ràng từng bước.
-- Rubric thang điểm chi tiết (pointsBreakdown) chia nhỏ các ý (0.25đ, 0.5đ...) tổng bằng 1.0 điểm.
+- Rubric thang điểm chi tiết (pointsBreakdown) chia nhỏ các ý (0.25đ, 0.5đ...) tổng bằng 1.0 điểm.${
+  wantsVisualOrTable
+    ? `
+- HỖ TRỢ KẺ BẢNG BIỂU & HÌNH MẪU THỰC HÀNH:
+  + Nếu câu hỏi yêu cầu thực hành bảng tính Excel: BẮT BUỘC trả về trường "practiceTable" với "type": "spreadsheet", "title", "headers", "rows" (ô cần lập công thức ghi "?"), "caption". QUY ƯỚC DÒNG EXCEL: hệ thống tự kẻ chữ cái cột A, B, C... và số dòng 1, 2, 3...; nếu có "title" thì Dòng 1 là tiêu đề gộp, Dòng 2 là headers, Dòng 3+ là rows (nếu không có title thì Dòng 1 là headers, Dòng 2+ là rows). Mọi địa chỉ ô/công thức (VD: =SUM(C3:E3), ô F3) PHẢI khớp tuyệt đối quy ước này!
+  + Nếu câu hỏi yêu cầu kẻ bảng biểu trong văn bản Word: trả về "practiceTable" với "type": "document", "title", "headers", "rows", "caption".
+  + Nếu câu hỏi yêu cầu chèn hình ảnh vào văn bản, bố cục trang Word/tờ rơi/PowerPoint, cây thư mục hoặc sơ đồ khối: đặt "hasFigure": true, cung cấp "figureDescription" và vẽ mã SVG chuẩn sắc nét trong "figureSvg" (viewBox="0 0 360 200" width="360" height="200", nền trắng #ffffff, chữ tiếng Việt rõ ràng).
+  + Nếu không cần bảng biểu đặt "practiceTable": null; nếu không cần hình vẽ đặt "hasFigure": false, "figureSvg": "".`
+    : ""
+}
 Schema JSON:
 {
   "id": ${questionId},
-  "question": "Yêu cầu bài toán / câu hỏi tự luận...",
+  "question": "Yêu cầu bài toán / câu hỏi...",
   "answer": "Đáp án / Hướng dẫn giải chi tiết...",
   "pointsBreakdown": [
     { "criteria": "Ý 1...", "points": "0.5" },
     { "criteria": "Ý 2...", "points": "0.5" }
-  ]
+  ]${wantsVisualOrTable ? `,
+  "practiceTable": null,
+  "hasFigure": false,
+  "figureSvg": "",
+  "figureDescription": ""` : ""}
 }`;
       }
 
@@ -3008,10 +3354,11 @@ Chỉ trả về JSON thuần tuý khớp với schema ở trên, không kèm l�
         userApiKeys,
         userCode,
         parts,
+        taskComplexity: "high",
         config: {
           responseMimeType: "application/json",
           temperature: 0.2,
-          maxOutputTokens: 4096,
+          maxOutputTokens: 6144,
         }
       });
 
@@ -3248,10 +3595,11 @@ Chỉ trả về JSON thuần tuý, không có markdown hay bất kỳ lời d�
         userApiKeys,
         userCode,
         parts,
+        taskComplexity: "balanced",
         config: {
           responseMimeType: "application/json",
           temperature: 0.3,
-          maxOutputTokens: 8192,
+          maxOutputTokens: 12288,
         }
       });
 
@@ -3355,20 +3703,24 @@ Chỉ trả về JSON thuần tuý, không có markdown hay bất kỳ lời d�
         });
       }
 
-      const client = new GoogleGenAI({ apiKey: cleanKey });
+      const client = new GoogleGenAI({
+        apiKey: cleanKey,
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+      });
       const testModels = [...GEMINI_CANDIDATE_MODELS];
 
       let lastErr: any = null;
       for (const testModel of testModels) {
         try {
-          const result = await client.models.generateContent({
+          const result = await client.interactions.create({
             model: testModel,
-            contents: "Hi",
-            config: { maxOutputTokens: 5 }
+            input: "Hi",
+            store: false,
+            generation_config: { max_output_tokens: 16 },
           });
-          if (result) {
+          if (result && extractInteractionOutputText(result)) {
             lastWorkingModel = testModel;
-            return res.json({ ok: true, message: `API Key hợp lệ và hoạt động tốt với cấu hình ${testModel}!` });
+            return res.json({ ok: true, message: `API Key hợp lệ và hoạt động tốt với Interactions API (${testModel})!` });
           }
         } catch (err: any) {
           lastErr = err;
@@ -3389,7 +3741,7 @@ Chỉ trả về JSON thuần tuý, không có markdown hay bất kỳ lời d�
         }
       }
 
-      // Fallback direct REST check if generateContent errored out (e.g. quota or busy)
+      // Fallback direct REST check if interactions errored out (e.g. quota or busy)
       try {
         const checkRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}`);
         const checkData = await checkRes.json();

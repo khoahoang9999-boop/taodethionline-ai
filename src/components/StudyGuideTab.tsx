@@ -23,12 +23,14 @@ import {
   Sliders,
   CheckSquare,
   Square,
-  AlertCircle
+  AlertCircle,
+  FolderArchive
 } from "lucide-react";
 import { ALL_TEXTBOOKS, Lesson } from "../data/textbooks";
 import { ALL_MATH_TEXTBOOKS } from "../data/math";
 import { exportStudyGuideToWord } from "../lib/docx-study-guide";
 import { StudyGuideData } from "../lib/docx-generator";
+import { buildShortBundleZipName } from "../lib/export-naming";
 import { isAccountLicensed } from "../lib/client-auth";
 import { parseAppliedQuestion } from "../lib/formatter";
 
@@ -54,6 +56,10 @@ interface StudyGuideTabProps {
   onSaveStudyGuide?: (guideData: any) => void;
   onOpenStorageModal?: () => void;
   loadedGuideData?: any;
+  onStudyGuideChange?: (guideData: any) => void;
+  hasExamData?: boolean;
+  isExportingZip?: boolean;
+  onDownloadBundleZip?: (guideData: any) => void;
 }
 
 function formatQuestionText(text: string) {
@@ -105,7 +111,11 @@ export function StudyGuideTab({
   onOpenApiKeyModal,
   onSaveStudyGuide,
   onOpenStorageModal,
-  loadedGuideData
+  loadedGuideData,
+  onStudyGuideChange,
+  hasExamData = false,
+  isExportingZip = false,
+  onDownloadBundleZip
 }: StudyGuideTabProps) {
   // Question Count Settings
   const isMath = subject.toLowerCase().trim().includes("toán");
@@ -316,6 +326,7 @@ export function StudyGuideTab({
       }
 
       setStudyGuideData(data);
+      if (onStudyGuideChange) onStudyGuideChange(data);
     } catch (err: any) {
       setError(err?.message || "Lỗi khi khởi tạo Đề cương ôn tập.");
     } finally {
@@ -729,6 +740,17 @@ export function StudyGuideTab({
 
                   <button
                     type="button"
+                    onClick={handleGenerateStudyGuide}
+                    disabled={isGenerating}
+                    className="flex items-center gap-1.5 px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold rounded-lg transition-all cursor-pointer disabled:opacity-50"
+                    title="Chưa ưng ý? Bấm để AI soạn lại bản đề cương khác"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>{isGenerating ? "Đang soạn lại..." : "Soạn lại"}</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={handleCopyContent}
                     className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-lg transition-all cursor-pointer"
                   >
@@ -742,8 +764,39 @@ export function StudyGuideTab({
                     className="flex items-center gap-1.5 px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg shadow transition-all cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>Tải File Word (.docx)</span>
+                    <span>Tải Word (.docx)</span>
                   </button>
+
+                  {onDownloadBundleZip && (
+                    <button
+                      type="button"
+                      onClick={() => onDownloadBundleZip(studyGuideData)}
+                      disabled={isExportingZip}
+                      className="flex items-center gap-1.5 px-4 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold rounded-lg shadow transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                      title={`Tải file nén: ${buildShortBundleZipName(
+                        {
+                          subject: studyGuideData?.subject || subject,
+                          grade: studyGuideData?.grade || grade,
+                          period: studyGuideData?.period || period,
+                          schoolYear: studyGuideData?.schoolYear || schoolYear,
+                        },
+                        !hasExamData
+                      )}`}
+                    >
+                      {isExportingZip ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <FolderArchive className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {isExportingZip
+                          ? "Đang nén..."
+                          : hasExamData
+                            ? "Tải toàn bộ ZIP (Đề + ĐC)"
+                            : "Tải file nén (.zip)"}
+                      </span>
+                    </button>
+                  )}
                 </div>
               </div>
 

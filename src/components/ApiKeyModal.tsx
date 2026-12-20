@@ -220,9 +220,9 @@ export default function ApiKeyModal({
                 )}
               </h3>
               <p className="text-[11px] text-slate-400 flex items-center gap-1.5 flex-wrap">
-                <span>Model AI: <strong className="text-emerald-400 font-mono">gemini-3.1-flash-lite</strong></span>
+                <span>Model AI: <strong className="text-emerald-400 font-mono">gemini-3.5-flash-lite</strong></span>
                 <span>•</span>
-                <span>Tự động xoay vòng Key khi hết hạn mức</span>
+                <span>Interactions API • Tự động xoay vòng Key</span>
               </p>
             </div>
           </div>
@@ -295,10 +295,10 @@ export default function ApiKeyModal({
             <div className="space-y-1">
               <p className="font-bold text-emerald-900 flex items-center gap-1.5">
                 <span>Cấu hình AI:</span>
-                <span className="font-mono bg-emerald-200/70 text-emerald-900 px-2 py-0.5 rounded text-[11px]">gemini-3.1-flash-lite</span>
+                <span className="font-mono bg-emerald-200/70 text-emerald-900 px-2 py-0.5 rounded text-[11px]">gemini-3.5-flash-lite / gemini-helium</span>
               </p>
               <p className="text-emerald-800">
-                Hệ thống hoạt động duy nhất trên mô hình <strong>gemini-3.1-flash-lite</strong>. Khi Key chính chạm giới hạn (Quota Limit 429), hệ thống sẽ
+                Hệ thống sử dụng chuẩn <strong>Gemini Interactions API</strong> mới nhất (ưu tiên <strong>gemini-3.5-flash-lite</strong> & <strong>gemini-helium</strong>). Khi Key chính chạm giới hạn (Quota Limit 429), hệ thống sẽ
                 <strong> tự động chuyển ngay sang Key tiếp theo</strong> trong danh sách của Quý Thầy/Cô mà không làm gián đoạn việc tạo đề.
               </p>
             </div>
