@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { formatVietnameseError } from "../lib/error-formatter";
 import { extractValidUserKeys, regenerateQuestionClientFallback } from "../lib/client-ai-fallback";
+import { normalizePointsBreakdown, normalizeAppliedQuestionPoints } from "../lib/pointsUtils";
 import { X, Sparkles, Edit3, Loader2, Check, AlertCircle, Plus, Trash2, HelpCircle, Image as ImageIcon, Table as TableIcon } from "lucide-react";
 import PracticeTableView, { PracticeTable } from "./PracticeTableView";
 import MathFigureDisplay from "./MathFigureDisplay";
@@ -118,8 +119,8 @@ export default function QuestionEditModal({
     question: "",
     answer: "",
     pointsBreakdown: [
-      { criteria: "Ý 1: Xác định đúng phương pháp / cú pháp", points: "0.5" },
-      { criteria: "Ý 2: Trình bày kết quả / giải thuật hoàn chỉnh", points: "0.5" }
+      { criteria: "Ý 1: Xác định đúng phương pháp / cú pháp", points: "0,5" },
+      { criteria: "Ý 2: Trình bày kết quả / giải thuật hoàn chỉnh", points: "0,5" }
     ]
   });
 
@@ -164,10 +165,10 @@ export default function QuestionEditModal({
         figureSvg: questionData.figureSvg || "",
         figureDescription: questionData.figureDescription || "",
         pointsBreakdown: questionData.pointsBreakdown && questionData.pointsBreakdown.length > 0
-          ? questionData.pointsBreakdown.map((p: any) => ({ ...p }))
+          ? normalizePointsBreakdown(questionData.pointsBreakdown, 1.0)
           : [
-              { criteria: "Ý 1: Nêu đúng khái niệm / cú pháp", points: "0.5" },
-              { criteria: "Ý 2: Viết đúng kết quả / hoàn thiện bài toán", points: "0.5" }
+              { criteria: "Ý 1: Nêu đúng khái niệm / cú pháp", points: "0,5" },
+              { criteria: "Ý 2: Viết đúng kết quả / hoàn thiện bài toán", points: "0,5" }
             ]
       });
     }
@@ -236,7 +237,11 @@ export default function QuestionEditModal({
         }
       }
 
-      setAiPreviewData(generated);
+      setAiPreviewData(
+        questionType === "applied"
+          ? normalizeAppliedQuestionPoints(generated, 1.0)
+          : generated
+      );
     } catch (err: any) {
       setAiError(formatVietnameseError(err));
     } finally {
@@ -297,7 +302,7 @@ export default function QuestionEditModal({
     } else if (questionType === "tf") {
       onSaveQuestion(manualTf);
     } else {
-      onSaveQuestion(manualApplied);
+      onSaveQuestion(normalizeAppliedQuestionPoints(manualApplied, 1.0));
     }
     onClose();
   };
@@ -752,14 +757,14 @@ export default function QuestionEditModal({
                   <div>
                     <div className="flex justify-between items-center mb-1.5">
                       <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">
-                        Thang điểm chi tiết (Rubric):
+                        Thang điểm chi tiết (chỉ dùng mốc 0,25 / 0,5 / 0,75 / 1):
                       </label>
                       <button
                         type="button"
                         onClick={() => {
                           const newBreakdown = [
                             ...(manualApplied.pointsBreakdown || []),
-                            { criteria: "Ý tiêu chí mới...", points: "0.5" }
+                            { criteria: "Ý tiêu chí mới...", points: "0,25" }
                           ];
                           setManualApplied({ ...manualApplied, pointsBreakdown: newBreakdown });
                         }}
@@ -784,17 +789,22 @@ export default function QuestionEditModal({
                             className="flex-1 text-xs border border-gray-300 rounded p-1.5 text-gray-800"
                             placeholder="Mô tả tiêu chí..."
                           />
-                          <input
-                            type="text"
-                            value={pb.points}
+                          <select
+                            value={pb.points.replace(".", ",")}
                             onChange={(e) => {
                               const newBreakdown = [...(manualApplied.pointsBreakdown || [])];
                               newBreakdown[idx] = { ...pb, points: e.target.value };
                               setManualApplied({ ...manualApplied, pointsBreakdown: newBreakdown });
                             }}
-                            className="w-20 text-xs border border-gray-300 rounded p-1.5 text-center font-bold text-blue-900"
-                            placeholder="0.5"
-                          />
+                            className="w-20 text-xs border border-gray-300 rounded p-1.5 text-center font-bold text-blue-900 bg-white"
+                          >
+                            {["0,25", "0,5", "0,75", "1", "1,25", "1,5", "1,75", "2"].map((opt) => (
+                              <option key={opt} value={opt}>{opt}</option>
+                            ))}
+                            {!["0,25", "0,5", "0,75", "1", "1,25", "1,5", "1,75", "2"].includes(pb.points.replace(".", ",")) && (
+                              <option value={pb.points.replace(".", ",")}>{pb.points.replace(".", ",")}</option>
+                            )}
+                          </select>
                           <span className="text-xs text-gray-500">điểm</span>
                           <button
                             type="button"

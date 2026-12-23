@@ -41,6 +41,7 @@ import {
   getTodayIsoDate,
   getDefaultExamDateLocation
 } from "../lib/dateLocationUtils";
+import { getExamLessonSlot, setExamLessonSlot } from "../lib/headerUtils";
 
 interface ConfigTabProps {
   subject: string;
@@ -154,6 +155,7 @@ export default function ConfigTab({
   scanPpctNotice = "",
 }: ConfigTabProps) {
   const isCuoiKy = period && period.includes("Cuối");
+  const [lessonSlot, setLessonSlot] = useState<string>(() => getExamLessonSlot());
 
   const [stageEditorLesson, setStageEditorLesson] = useState<CustomLessonConfig | null>(null);
   const [stageDraft, setStageDraft] = useState<{
@@ -279,26 +281,6 @@ export default function ConfigTab({
           period
         );
         saveFullYearPpct(subject, grade, synced);
-      } catch {}
-      return nextConfig;
-    });
-    markDirty();
-  };
-
-  const handleToggleFirstHalfLesson = (lessonId: string) => {
-    setScopeConfig((prev) => {
-      const nextFirst = (prev?.firstHalfLessons || []).map((l) =>
-        l.id === lessonId ? { ...l, selected: !l.selected } : l
-      );
-      const nextConfig: ScopeConfigData = {
-        ...prev,
-        subject,
-        grade,
-        period,
-        firstHalfLessons: nextFirst,
-      };
-      try {
-        localStorage.setItem("khaothi_current_scope_config", JSON.stringify(nextConfig));
       } catch {}
       return nextConfig;
     });
@@ -469,13 +451,13 @@ export default function ConfigTab({
             </div>
           </div>
 
-          {/* HÀNG 1: THÔNG TIN CƠ BẢN (4 CỘT) */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1.35fr_1.35fr_150px_130px] gap-3">
-            {/* Đơn vị quản lý */}
+          {/* HÀNG 1: THÔNG TIN CƠ BẢN (5 CỘT) */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1.25fr_1.25fr_130px_110px_110px] gap-3">
+            {/* Tổ chuyên môn */}
             <div>
               <label className="block text-[11.5px] font-bold text-slate-900 mb-1 flex items-center gap-1 truncate">
                 <Building2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                <span>XÃ / SỞ GD&ĐT <span className="text-rose-500">*</span></span>
+                <span>Tổ chuyên môn <span className="text-rose-500">*</span></span>
               </label>
               <input
                 type="text"
@@ -484,7 +466,7 @@ export default function ConfigTab({
                   if (setDepartmentName) setDepartmentName(e.target.value);
                   markDirty();
                 }}
-                placeholder="VD: XÃ HÀM YÊN"
+                placeholder="VD: TỔ: KHOA HỌC TỰ NHIÊN"
                 className="w-full text-xs font-medium border border-slate-300 rounded-lg px-2.5 py-2 bg-slate-50/60 focus:bg-white focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none transition-all placeholder:text-slate-400"
               />
             </div>
@@ -537,6 +519,25 @@ export default function ConfigTab({
                   markDirty();
                 }}
                 placeholder="45 phút"
+                className="w-full text-xs font-bold text-center border border-slate-300 rounded-lg px-2 py-2 bg-slate-50/60 focus:bg-white focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none transition-all placeholder:text-slate-400 text-slate-800"
+              />
+            </div>
+
+            {/* Tiết PPCT */}
+            <div>
+              <label className="block text-[11.5px] font-bold text-slate-900 mb-1 truncate">
+                Tiết PPCT
+              </label>
+              <input
+                type="text"
+                value={lessonSlot}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setLessonSlot(val);
+                  setExamLessonSlot(val);
+                  markDirty();
+                }}
+                placeholder="VD: 67+68"
                 className="w-full text-xs font-bold text-center border border-slate-300 rounded-lg px-2 py-2 bg-slate-50/60 focus:bg-white focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none transition-all placeholder:text-slate-400 text-slate-800"
               />
             </div>
@@ -1061,37 +1062,31 @@ export default function ConfigTab({
                       1. Nửa đầu học kỳ (Mức 30% - 3,0 điểm):
                     </span>
                     <div className="flex items-center gap-1.5">
-                      {(scopeConfig?.firstHalfLessons || []).length > 1 && (
+                      {(scopeConfig?.firstHalfLessons || []).some((l) => !l.selected) && (
                         <button
                           type="button"
-                          onClick={() => {
-                            const allSelected = (scopeConfig?.firstHalfLessons || []).every((l) => l.selected);
-                            handleSelectAllFirstHalf(!allSelected);
-                          }}
-                          className="text-[10px] text-blue-700 hover:text-blue-900 underline font-medium cursor-pointer"
-                          title="Bật/tắt chọn tất cả bài nửa đầu kỳ"
+                          onClick={() => handleSelectAllFirstHalf(true)}
+                          className="text-[10px] text-amber-800 bg-amber-100 hover:bg-amber-200 border border-amber-300 px-1.5 py-0.5 rounded font-bold cursor-pointer"
+                          title="Khôi phục chọn đủ 100% tất cả các bài nửa đầu kỳ"
                         >
-                          {(scopeConfig?.firstHalfLessons || []).every((l) => l.selected) ? "Chỉ giữ 1 bài" : "Chọn hết"}
+                          Khôi phục đủ {(scopeConfig?.firstHalfLessons || []).length} bài
                         </button>
                       )}
                       <span className="text-[10px] text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded font-semibold">
-                        {(scopeConfig?.firstHalfLessons || []).filter(l => l.selected).length}/{(scopeConfig?.firstHalfLessons || []).length} bài
+                        {(scopeConfig?.firstHalfLessons || []).filter(l => l.selected).length} bài (bắt buộc đủ 100%)
                       </span>
                     </div>
                   </div>
-                  <p className="text-[10.5px] text-slate-500 italic">
-                    Không bắt buộc lấy hết tất cả các bài nửa đầu — thầy/cô có thể tích chọn bất kỳ bài trọng tâm nào (hoặc giữ nguyên để AI tự chọn linh hoạt đạt đúng 3,0 điểm).
-                  </p>
-                  {(scopeConfig?.firstHalfLessons || []).length === 0 ? (
+                  {(scopeConfig?.firstHalfLessons || []).filter(l => l.selected).length === 0 ? (
                     <p className="text-slate-500 italic text-[11px] pl-2 border-l-2 border-slate-300">
-                      Chưa có bài nửa đầu kỳ
+                      Chưa chọn bài nửa đầu kỳ
                     </p>
                   ) : (
                     <div className="border border-blue-200 rounded-md overflow-hidden bg-white max-h-56 overflow-y-auto">
                       <table className="w-full text-left text-[11px] border-collapse">
                         <thead className="bg-blue-50/70 border-b border-blue-100 sticky top-0 z-10">
                           <tr>
-                            <th className="py-1.5 px-1.5 font-semibold text-blue-800 text-center w-8 border-r border-blue-100/50">Chọn</th>
+                            <th className="py-1.5 px-2 font-semibold text-blue-800 text-center w-8 border-r border-blue-100/50">STT</th>
                             <th className="py-1.5 px-2 font-semibold text-blue-800">Tên bài học</th>
                             <th className="py-1.5 px-2 font-semibold text-blue-800 text-center w-36 border-l border-blue-100/50" title="Sửa số tiết hoặc bấm Phân kỳ để chia tiết vào 4 giai đoạn cả năm">
                               Số tiết / Phân kỳ
@@ -1099,24 +1094,12 @@ export default function ConfigTab({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-blue-50">
-                          {(scopeConfig?.firstHalfLessons || []).map((l) => {
+                          {(scopeConfig?.firstHalfLessons || []).filter(l => l.selected).map((l, idx) => {
                             const badge = getLessonBadge(l);
-                            const isChecked = Boolean(l.selected);
                             return (
-                            <tr key={l.id} className={!isChecked ? "bg-slate-50/80 opacity-60 hover:opacity-85" : badge ? "bg-violet-50/40 hover:bg-violet-50" : "hover:bg-blue-50/40"}>
-                              <td className="py-1 px-1.5 text-center border-r border-blue-50">
-                                <input
-                                  type="checkbox"
-                                  checked={isChecked}
-                                  onChange={() => handleToggleFirstHalfLesson(l.id)}
-                                  className="w-3.5 h-3.5 rounded border-blue-300 text-blue-600 focus:ring-blue-500 cursor-pointer accent-blue-600"
-                                  title={isChecked ? "Bỏ chọn bài này khỏi đề cuối kỳ (vẫn giữ trong PPCT)" : "Chọn đưa bài này vào đề cuối kỳ"}
-                                />
-                              </td>
-                              <td
-                                onClick={() => handleToggleFirstHalfLesson(l.id)}
-                                className={`py-1 px-2 font-medium cursor-pointer select-none ${isChecked ? "text-slate-800" : "text-slate-400 line-through"}`}
-                              >
+                            <tr key={l.id} className={badge ? "bg-violet-50/40 hover:bg-violet-50" : "hover:bg-blue-50/40"}>
+                              <td className="py-1 px-1.5 text-center text-slate-500 border-r border-blue-50">{idx + 1}</td>
+                              <td className="py-1 px-2 text-slate-800 font-medium">
                                 <div className="flex items-center gap-1.5 flex-wrap">
                                   <span>{l.name}</span>
                                   {badge && (
@@ -1171,7 +1154,7 @@ export default function ConfigTab({
                                     type="button"
                                     onClick={() => handleRemoveLessonInline(l.id, "firstHalf")}
                                     className="p-0.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
-                                    title="Xóa bài này khỏi nửa đầu kỳ trong PPCT"
+                                    title="Bỏ bài này khỏi nửa đầu kỳ"
                                   >
                                     <X className="w-3.5 h-3.5" />
                                   </button>
@@ -1193,7 +1176,7 @@ export default function ConfigTab({
                       2. Nửa sau học kỳ (Mức 70% - 7,0 điểm):
                     </span>
                     <span className="text-[10px] text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded font-semibold">
-                      {(scopeConfig?.secondHalfLessons || []).filter(l => l.selected).length} bài
+                      {(scopeConfig?.secondHalfLessons || []).filter(l => l.selected).length} bài (bắt buộc đủ 100%)
                     </span>
                   </div>
                   {(scopeConfig?.secondHalfLessons || []).filter(l => l.selected).length === 0 ? (

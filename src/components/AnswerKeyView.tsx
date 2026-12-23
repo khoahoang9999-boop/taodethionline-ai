@@ -1,5 +1,11 @@
 import React, { useState } from "react";
 import { parseAppliedQuestion, formatAnswerLines } from "../lib/formatter";
+import {
+  formatSchoolHeaderLine,
+  formatGroupHeaderLine,
+  formatSchoolYearLine,
+} from "../lib/headerUtils";
+import { normalizePointsBreakdown, sanitizeInlineNonQuarterPoints } from "../lib/pointsUtils";
 import { Edit3, Check, Sparkles, AlertCircle } from "lucide-react";
 import SignatureBlock from "./SignatureBlock";
 
@@ -116,15 +122,15 @@ export default function AnswerKeyView({
 
       {/* Header */}
       <div className="flex justify-between items-start text-[13pt] leading-tight pb-2 border-b border-black">
-        <div className="text-center font-bold uppercase w-[42%]">
-          <p className="text-[13pt]">{departmentName || "XÃ HÀM YÊN"}</p>
-          <p className="text-[13pt]">{schoolName || "TRƯỜNG THCS TÂN LOAN"}</p>
+        <div className="text-center font-bold uppercase w-[40%]">
+          <p className="text-[13pt]">{formatSchoolHeaderLine(schoolName)}</p>
+          <p className="text-[13pt]">{formatGroupHeaderLine(departmentName)}</p>
           <div className="w-24 h-[1px] bg-black mx-auto mt-1.5"></div>
         </div>
-        <div className="text-center font-bold uppercase w-[58%]">
+        <div className="text-center font-bold uppercase w-[60%]">
           <p className="text-[13pt]">HƯỚNG DẪN CHẤM VÀ ĐÁP ÁN</p>
           <p className="text-[13pt]">{title}</p>
-          <p className="text-[13pt]">NĂM HỌC {schoolYear || "2026 - 2027"}</p>
+          <p className="text-[13pt]">{formatSchoolYearLine(schoolYear)}</p>
           <p className="text-[13pt] font-bold text-blue-900 mt-0.5">MÃ ĐỀ: {examCode}</p>
           <div className="w-24 h-[1px] bg-black mx-auto mt-1.5"></div>
         </div>
@@ -437,7 +443,11 @@ export default function AnswerKeyView({
               <tbody>
                 {applied.map((q, idx) => {
                   const parsed = parseAppliedQuestion(q.question);
-                  const answerLines = formatAnswerLines(q.answer);
+                  const answerLines = formatAnswerLines(sanitizeInlineNonQuarterPoints(q.answer || ""));
+                  const normalizedBreakdown =
+                    q.pointsBreakdown && q.pointsBreakdown.length > 0
+                      ? normalizePointsBreakdown(q.pointsBreakdown, 1.0)
+                      : [];
 
                   return (
                     <tr key={q.id} className="align-top hover:bg-gray-50/40">
@@ -485,11 +495,11 @@ export default function AnswerKeyView({
                             })}
                           </div>
                         </div>
-                        {q.pointsBreakdown && q.pointsBreakdown.length > 0 && (
+                        {normalizedBreakdown.length > 0 && (
                           <div className="space-y-1 pt-1">
                             <p className="font-bold text-gray-800 text-[11px]">Thang điểm chi tiết:</p>
                             <ul className="list-disc pl-4 space-y-0.5 text-gray-700">
-                              {q.pointsBreakdown.map((pb, pbIdx) => (
+                              {normalizedBreakdown.map((pb, pbIdx) => (
                                 <li key={pbIdx} className="flex justify-between items-center text-[11px] border-b border-gray-100 pb-0.5">
                                   <span>{pb.criteria}</span>
                                   <span className="font-bold text-blue-800 shrink-0 ml-2">{pb.points} điểm</span>

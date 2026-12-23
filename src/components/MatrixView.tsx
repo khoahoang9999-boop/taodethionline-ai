@@ -1,7 +1,20 @@
 import React, { useMemo } from "react";
 import { getMathStandardObjectives } from "../data/mathObjectives";
-import { normalizeMatrixPercentages, partitionFinalExamHalves } from "../lib/matrixUtils";
+import {
+  normalizeMatrixPercentages,
+  partitionFinalExamHalves,
+  computeMatrixQuestionLabels,
+} from "../lib/matrixUtils";
 import { formatPeriodDisplayLower, isTinHoc6GiuaKy1 } from "../data/textbooks";
+import {
+  formatSchoolHeaderLine,
+  formatGroupHeaderLine,
+  formatExamLessonSlotText,
+  getExamLessonSlot,
+  formatSchoolYearLine,
+  formatSubjectClassLine,
+  formatExamTimeParts,
+} from "../lib/headerUtils";
 
 interface MatrixRow {
   topic: string;
@@ -118,6 +131,11 @@ export default function MatrixView({
 
   const isMath = subject.toLowerCase().trim().includes("toán") || matrix.some(r => (r.sa_nb || 0) > 0 || (r.sa_th || 0) > 0 || (r.sa_vd || 0) > 0);
 
+  const rowLabels = useMemo(
+    () => computeMatrixQuestionLabels(matrix, isMath),
+    [matrix, isMath]
+  );
+
   // Partition matrix rows into strictly contiguous First Half (30%) and Second Half (70%) for Final exams
   const { firstHalfIndices, secondHalfIndices } = useMemo(
     () => partitionFinalExamHalves(matrix, isFinalExam, { subject, grade, period }),
@@ -220,9 +238,29 @@ export default function MatrixView({
       {isMath ? (
         <>
           {/* Header Môn Toán */}
-          <div className="text-center font-bold text-[13pt] leading-tight pb-3">
-            <p className="uppercase tracking-wide">KIỂM TRA {periodUpper} – NĂM HỌC {schoolYear || "2026-2027"}</p>
-            <p className="font-bold text-[13pt] mt-0.5">Môn: Toán {grade}</p>
+          <div className="flex justify-between items-start text-[13pt] leading-snug pb-3">
+            <div className="text-center font-bold uppercase w-[40%]">
+              <p className="text-[13pt]">{formatSchoolHeaderLine(schoolName)}</p>
+              <p className="text-[13pt]">{formatGroupHeaderLine(departmentName)}</p>
+              <div className="w-24 h-[1px] bg-black mx-auto mt-1.5"></div>
+            </div>
+            <div className="text-center w-[60%]">
+              <p className="text-[13pt] font-bold">
+                {formatExamLessonSlotText(getExamLessonSlot())}
+              </p>
+              <p className="text-[13pt] font-bold uppercase">ĐỀ KIỂM TRA {periodUpper}</p>
+              <p className="text-[13pt] font-bold uppercase">{formatSchoolYearLine(schoolYear)}</p>
+              <p className="text-[13pt] font-bold">{formatSubjectClassLine(subject, grade)}</p>
+              {(() => {
+                const { prefix, note } = formatExamTimeParts(time);
+                return (
+                  <p className="text-[13pt]">
+                    {prefix}
+                    <span className="italic">{note}</span>
+                  </p>
+                );
+              })()}
+            </div>
           </div>
 
           {/* I. MỤC TIÊU */}
@@ -285,15 +323,27 @@ export default function MatrixView({
         <>
           {/* Header Tin học */}
           <div className="flex justify-between items-start text-[13pt] leading-tight pb-3">
-            <div className="text-center font-bold uppercase">
-              <p className="text-[13pt]">{departmentName || "XÃ HÀM YÊN"}</p>
-              <p className="text-[13pt]">{schoolName || "TRƯỜNG THCS TÂN LOAN"}</p>
-              <div className="w-20 h-[1px] bg-black mx-auto mt-1"></div>
+            <div className="text-center font-bold uppercase w-[40%]">
+              <p className="text-[13pt]">{formatSchoolHeaderLine(schoolName)}</p>
+              <p className="text-[13pt]">{formatGroupHeaderLine(departmentName)}</p>
+              <div className="w-24 h-[1px] bg-black mx-auto mt-1.5"></div>
             </div>
-            <div className="text-center font-bold uppercase">
-              <p className="text-[13pt]">KHUNG MA TRẬN ĐỀ KIỂM TRA {periodUpper}</p>
-              <p className="text-[13pt]">MÔN: {subject.toUpperCase()} {grade} - NĂM HỌC {schoolYear || "2026 - 2027"}</p>
-              <p className="normal-case font-normal italic text-[13pt]">(Thời gian làm bài: {time || "45 phút"})</p>
+            <div className="text-center w-[60%]">
+              <p className="text-[13pt] font-bold">
+                {formatExamLessonSlotText(getExamLessonSlot())}
+              </p>
+              <p className="text-[13pt] font-bold uppercase">ĐỀ KIỂM TRA {periodUpper}</p>
+              <p className="text-[13pt] font-bold uppercase">{formatSchoolYearLine(schoolYear)}</p>
+              <p className="text-[13pt] font-bold">{formatSubjectClassLine(subject, grade)}</p>
+              {(() => {
+                const { prefix, note } = formatExamTimeParts(time);
+                return (
+                  <p className="text-[13pt]">
+                    {prefix}
+                    <span className="italic">{note}</span>
+                  </p>
+                );
+              })()}
             </div>
           </div>
 
@@ -325,7 +375,13 @@ export default function MatrixView({
       )}
 
       {/* Matrix Table */}
-      <div className="overflow-x-auto pt-2">
+      <p className="text-[11pt] italic text-black text-justify pt-1">
+        <span className="font-bold not-italic">Ghi chú:</span>{" "}
+        Ký hiệu <span className="font-semibold not-italic">C.1,2</span> là Câu 1, 2 của phần tương ứng (mỗi phần đều đánh số từ Câu 1);{" "}
+        <span className="font-semibold not-italic">1.a,b</span> là ý a, b của Câu 1 (phần Đúng - Sai).{" "}
+        Các mã đề (<span className="font-semibold not-italic">001, 002, 003, 004…</span>) dùng chung 01 Ma trận và 01 Bảng đặc tả vì vị trí từng câu được khóa đồng nhất 1:1 (chỉ thay đổi tình huống/số liệu và đảo thứ tự phương án).
+      </p>
+      <div className="overflow-x-auto pt-1">
         <table className="w-full border-collapse border-2 border-black text-[12px] leading-snug">
           <thead>
             {/* Header Row 1 */}
@@ -366,29 +422,29 @@ export default function MatrixView({
             {/* Header Row 3 (Biết / Hiểu / VD) */}
             <tr className="bg-white font-medium text-center text-[10px]">
               {/* MCQ */}
-              <th className="border border-black p-0.5 w-7">Biết</th>
-              <th className="border border-black p-0.5 w-7">Hiểu</th>
-              <th className="border border-black p-0.5 w-7">VD</th>
+              <th className="border border-black p-0.5 min-w-[38px]">Biết</th>
+              <th className="border border-black p-0.5 min-w-[38px]">Hiểu</th>
+              <th className="border border-black p-0.5 min-w-[38px]">VD</th>
               {/* TF */}
-              <th className="border border-black p-0.5 w-7">Biết</th>
-              <th className="border border-black p-0.5 w-7">Hiểu</th>
-              <th className="border border-black p-0.5 w-7">VD</th>
+              <th className="border border-black p-0.5 min-w-[44px]">Biết</th>
+              <th className="border border-black p-0.5 min-w-[44px]">Hiểu</th>
+              <th className="border border-black p-0.5 min-w-[44px]">VD</th>
               {/* Short Answer (if Math) */}
               {isMath && (
                 <>
-                  <th className="border border-black p-0.5 w-7 bg-amber-50/50">Biết</th>
-                  <th className="border border-black p-0.5 w-7 bg-amber-50/50">Hiểu</th>
-                  <th className="border border-black p-0.5 w-7 bg-amber-50/50">VD</th>
+                  <th className="border border-black p-0.5 min-w-[38px] bg-amber-50/50">Biết</th>
+                  <th className="border border-black p-0.5 min-w-[38px] bg-amber-50/50">Hiểu</th>
+                  <th className="border border-black p-0.5 min-w-[38px] bg-amber-50/50">VD</th>
                 </>
               )}
               {/* TL */}
-              <th className="border border-black p-0.5 w-7">Biết</th>
-              <th className="border border-black p-0.5 w-7">Hiểu</th>
-              <th className="border border-black p-0.5 w-7">VD</th>
+              <th className="border border-black p-0.5 min-w-[38px]">Biết</th>
+              <th className="border border-black p-0.5 min-w-[38px]">Hiểu</th>
+              <th className="border border-black p-0.5 min-w-[38px]">VD</th>
               {/* Total Count */}
-              <th className="border border-black p-0.5 w-7 font-bold">Biết</th>
-              <th className="border border-black p-0.5 w-7 font-bold">Hiểu</th>
-              <th className="border border-black p-0.5 w-7 font-bold">VD</th>
+              <th className="border border-black p-0.5 w-8 font-bold">Biết</th>
+              <th className="border border-black p-0.5 w-8 font-bold">Hiểu</th>
+              <th className="border border-black p-0.5 w-8 font-bold">VD</th>
             </tr>
           </thead>
 
@@ -430,32 +486,10 @@ export default function MatrixView({
                     {row.content}
                   </td>
 
-                  {/* Column 3: Số tiết (Merged for 30% and 70% in final exams) */}
-                  {isFinalExam ? (
-                    isFirstHalfStart ? (
-                      <td
-                        className="border border-black p-1 text-center align-middle font-medium bg-white"
-                        rowSpan={firstHalfIndices.length}
-                      >
-                        {firstHalfPeriods}
-                      </td>
-                    ) : isSecondHalfStart ? (
-                      <td
-                        className="border border-black p-1 text-center align-middle font-medium bg-white"
-                        rowSpan={secondHalfIndices.length}
-                      >
-                        {secondHalfPeriods}
-                      </td>
-                    ) : inFirstHalf || inSecondHalf ? null : (
-                      <td className="border border-black p-1 text-center align-middle">
-                        {row.periods || ""}
-                      </td>
-                    )
-                  ) : (
-                    <td className="border border-black p-1 text-center align-middle">
-                      {row.periods || ""}
-                    </td>
-                  )}
+                  {/* Column 3: Số tiết (hiển thị cụ thể theo từng bài, không gộp) */}
+                  <td className="border border-black p-1 text-center align-middle">
+                    {row.periods || ""}
+                  </td>
 
                   {/* Column 4: % Thời lượng (Merged with blue font for 30% and 70%) */}
                   {isFinalExam ? (
@@ -485,28 +519,28 @@ export default function MatrixView({
                   )}
 
                   {/* MCQ (Biết, Hiểu, VD) */}
-                  <td className="border border-black p-1 text-center">{formatCount(row.mcq_nb)}</td>
-                  <td className="border border-black p-1 text-center">{formatCount(row.mcq_th)}</td>
-                  <td className="border border-black p-1 text-center">{formatCount(row.mcq_vd)}</td>
+                  <td className="border border-black p-1 text-center text-[11px] font-medium whitespace-nowrap">{rowLabels[idx]?.mcq_nb || ""}</td>
+                  <td className="border border-black p-1 text-center text-[11px] font-medium whitespace-nowrap">{rowLabels[idx]?.mcq_th || ""}</td>
+                  <td className="border border-black p-1 text-center text-[11px] font-medium whitespace-nowrap">{rowLabels[idx]?.mcq_vd || ""}</td>
 
                   {/* TF (Biết, Hiểu, VD) */}
-                  <td className="border border-black p-1 text-center">{formatCount(row.tf_nb)}</td>
-                  <td className="border border-black p-1 text-center">{formatCount(row.tf_th)}</td>
-                  <td className="border border-black p-1 text-center">{formatCount(row.tf_vd)}</td>
+                  <td className="border border-black p-1 text-center text-[11px] font-medium whitespace-nowrap">{rowLabels[idx]?.tf_nb || ""}</td>
+                  <td className="border border-black p-1 text-center text-[11px] font-medium whitespace-nowrap">{rowLabels[idx]?.tf_th || ""}</td>
+                  <td className="border border-black p-1 text-center text-[11px] font-medium whitespace-nowrap">{rowLabels[idx]?.tf_vd || ""}</td>
 
                   {/* SA (Biết, Hiểu, VD) if Math */}
                   {isMath && (
                     <>
-                      <td className="border border-black p-1 text-center bg-amber-50/30">{formatCount(row.sa_nb)}</td>
-                      <td className="border border-black p-1 text-center bg-amber-50/30">{formatCount(row.sa_th)}</td>
-                      <td className="border border-black p-1 text-center bg-amber-50/30">{formatCount(row.sa_vd)}</td>
+                      <td className="border border-black p-1 text-center text-[11px] font-medium whitespace-nowrap bg-amber-50/30">{rowLabels[idx]?.sa_nb || ""}</td>
+                      <td className="border border-black p-1 text-center text-[11px] font-medium whitespace-nowrap bg-amber-50/30">{rowLabels[idx]?.sa_th || ""}</td>
+                      <td className="border border-black p-1 text-center text-[11px] font-medium whitespace-nowrap bg-amber-50/30">{rowLabels[idx]?.sa_vd || ""}</td>
                     </>
                   )}
 
                   {/* TL (Biết, Hiểu, VD) */}
-                  <td className="border border-black p-1 text-center">{formatCount(row.tl_nb)}</td>
-                  <td className="border border-black p-1 text-center">{formatCount(row.tl_th)}</td>
-                  <td className="border border-black p-1 text-center">{formatCount(row.tl_vd)}</td>
+                  <td className="border border-black p-1 text-center text-[11px] font-medium whitespace-nowrap">{rowLabels[idx]?.tl_nb || ""}</td>
+                  <td className="border border-black p-1 text-center text-[11px] font-medium whitespace-nowrap">{rowLabels[idx]?.tl_th || ""}</td>
+                  <td className="border border-black p-1 text-center text-[11px] font-medium whitespace-nowrap">{rowLabels[idx]?.tl_vd || ""}</td>
 
                   {/* Total Counts per row (Biết, Hiểu, VD in RED as shown in reference) */}
                   <td className="border border-black p-1 text-center font-bold text-red-600">

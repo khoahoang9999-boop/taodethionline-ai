@@ -3,6 +3,16 @@ import { parseAppliedQuestion } from "../lib/formatter";
 import { Edit3 } from "lucide-react";
 import MathFigureDisplay from "./MathFigureDisplay";
 import PracticeTableView, { PracticeTable } from "./PracticeTableView";
+import {
+  formatSchoolHeaderLine,
+  formatGroupHeaderLine,
+  formatExamLessonSlotText,
+  getExamLessonSlot,
+  formatExamTimeParts,
+  formatSubjectClassLine,
+  formatSchoolYearLine,
+  formatExamPaperTitle,
+} from "../lib/headerUtils";
 
 interface MCQ {
   id: number;
@@ -70,6 +80,10 @@ interface ExamPaperViewProps {
   departmentName?: string;
   schoolName: string;
   schoolYear: string;
+  subject?: string;
+  grade?: string;
+  period?: string;
+  examLessonSlot?: string;
   examCode?: string;
   mcq?: MCQ[];
   tf?: TFQuestion[];
@@ -102,9 +116,13 @@ const getOptionLayout = (options: string[] = []) => {
 export default function ExamPaperView({
   title = "ĐỀ KIỂM TRA MÔN TIN HỌC",
   time = "45 phút",
-  departmentName = "XÃ HÀM YÊN",
+  departmentName = "TỔ: KHOA HỌC TỰ NHIÊN",
   schoolName,
   schoolYear,
+  subject,
+  grade,
+  period,
+  examLessonSlot,
   examCode = "001",
   mcq = [],
   tf = [],
@@ -140,19 +158,34 @@ export default function ExamPaperView({
       style={{ fontFamily: '"Times New Roman", Times, "Liberation Serif", serif' }}
     >
       {/* Header */}
-      <div className="flex justify-between items-start text-[13pt] leading-tight pb-2 border-b border-black">
-        <div className="text-center font-bold uppercase w-[42%]">
-          <p className="text-[13pt]">{departmentName || "XÃ HÀM YÊN"}</p>
-          <p className="text-[13pt]">{schoolName || "TRƯỜNG THCS TÂN LOAN"}</p>
-          <div className="w-24 h-[1px] bg-black mx-auto mt-1.5"></div>
-          <p className="text-[13pt] font-normal normal-case italic mt-1">Đề chính thức</p>
+      <div className="flex justify-between items-start text-[13pt] leading-snug pb-2 border-b border-black">
+        <div className="text-center font-bold uppercase w-[40%]">
+          <p className="text-[13pt]">{formatSchoolHeaderLine(schoolName)}</p>
+          <p className="text-[13pt]">{formatGroupHeaderLine(departmentName)}</p>
+          <div className="inline-block border border-black px-4 py-1 mt-2">
+            <span className="text-[12.5pt] font-bold normal-case text-[#C00000]">Đề chính thức</span>
+          </div>
         </div>
-        <div className="text-center font-bold uppercase w-[58%]">
-          <p className="text-[13pt]">{title}</p>
-          <p className="text-[13pt]">NĂM HỌC {schoolYear || "2026 - 2027"}</p>
-          <p className="normal-case font-normal italic text-[13pt]">(Thời gian làm bài: {time} - Không kể thời gian giao đề)</p>
-          <p className="text-[13pt] font-bold text-blue-900 mt-0.5">Mã đề thi: {examCode}</p>
-          <div className="w-24 h-[1px] bg-black mx-auto mt-1.5"></div>
+        <div className="text-center w-[60%]">
+          <p className="text-[13pt] font-bold">
+            {formatExamLessonSlotText(examLessonSlot || getExamLessonSlot())}
+          </p>
+          <p className="text-[13pt] font-bold uppercase">
+            {formatExamPaperTitle(title, period)}
+          </p>
+          <p className="text-[13pt] font-bold uppercase">{formatSchoolYearLine(schoolYear)}</p>
+          <p className="text-[13pt] font-bold">
+            {subject ? formatSubjectClassLine(subject, grade) : (hasShortAnswer ? `Môn: Toán - Lớp ${grade || "8"}` : `Môn: Tin học - Lớp ${grade || "6"}`)}
+          </p>
+          {(() => {
+            const { prefix, note } = formatExamTimeParts(time);
+            return (
+              <p className="text-[13pt]">
+                {prefix}
+                <span className="italic">{note}</span>
+              </p>
+            );
+          })()}
         </div>
       </div>
 

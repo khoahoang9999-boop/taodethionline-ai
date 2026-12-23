@@ -15,6 +15,7 @@ import {
 } from "./src/data/textbooks";
 import { normalizeMatrixPercentages } from "./src/lib/matrixUtils";
 import { fixDiagramSvg } from "./src/lib/svgDiagramFixer";
+import { normalizeAppliedQuestionPoints } from "./src/lib/pointsUtils";
 import { ALL_MATH_TEXTBOOKS } from "./src/data/math";
 import {
   getAllAccounts,
@@ -412,12 +413,14 @@ async function executeGeminiWithFailover({
             };
           }
           const genConfig: Record<string, any> = {};
-          if (config?.maxOutputTokens) {
-            genConfig.max_output_tokens = config.maxOutputTokens;
-          }
           const thinkingLevel = resolveThinkingLevelForModel(modelName, taskComplexity);
           if (thinkingLevel) {
             genConfig.thinking_level = thinkingLevel;
+          }
+          // Note: max_output_tokens includes BOTH thinking tokens and output tokens.
+          // Only set explicit small caps (e.g. verification pings); omit tight caps for full JSON generation so thinking never truncates output.
+          if (config?.maxOutputTokens && config.maxOutputTokens < 1024) {
+            genConfig.max_output_tokens = config.maxOutputTokens;
           }
           if (Object.keys(genConfig).length > 0) {
             createParams.generation_config = genConfig;
@@ -429,12 +432,15 @@ async function executeGeminiWithFailover({
           if (outputText) {
             if (validateJson) {
               try {
-                const parsedCheck = extractAndParseJson(outputText);
+                const parsedCheck = extractAndParseJson(outputText, true);
+                if (!parsedCheck || (typeof parsedCheck === "object" && !Array.isArray(parsedCheck) && Object.keys(parsedCheck).length === 0)) {
+                  throw new Error("Dữ liệu JSON AI trả về rỗng hoặc chưa hoàn chỉnh.");
+                }
                 if (validator && !validator(parsedCheck)) {
                   throw new Error("Dữ liệu JSON AI trả về thiếu trường bắt buộc.");
                 }
               } catch (parseErr: any) {
-                console.warn(`[Failover JSON Error] Key #${keyIdx + 1} (${keyLabel}) với Model ${modelName} parse/validate JSON lần ${attempt} chưa thành công:`, (parseErr as any)?.message);
+                console.warn(`[Failover JSON Warning] Key #${keyIdx + 1} (${keyLabel}) với Model ${modelName} parse/validate JSON lần ${attempt} chưa thành công:`, (parseErr as any)?.message);
                 lastError = parseErr;
                 if (attempt < maxAttempts) {
                   await new Promise((r) => setTimeout(r, 600 * attempt));
@@ -632,18 +638,90 @@ function fixLatexInRawJsonText(text: string): string {
         inStr = false;
         result += c;
         i++;
-      } else if (c === '\\') {
-        const next = text[i + 1] || "";
-        const rest = text.substring(i + 1);
-        const isStandardJsonEscape = (next === '"' || next === '\\' || next === '/' || next === 'n' || next === 'r' || next === 't');
-        const isLatexOrWord = /^[a-zA-Z{}(),_+\-*=><$#%^&|!]/.test(rest);
-
-        if (isLatexOrWord && (!isStandardJsonEscape || /^(begin|beta|frac|figure|right|left|text|times|tan|theta|sqrt|sum|int|infty|iff|implies|end|eq|approx|angle|alpha|array)/i.test(rest))) {
-          result += "\\\\";
-        } else {
-          result += "\\";
-        }
+      } else if (c === "\n") {
+        result += "\\n";
         i++;
+      } else if (c === "\r") {
+        result += "\\r";
+        i++;
+      } else if (c === "\t") {
+        result += "\\t";
+        i++;
+      } else if (c.charCodeAt(0) < 0x20) {
+        // Strip raw invalid JSON control chars inside strings
+        i++;
+      } else if (c === "\\") {
+        const next = text[i + 1];
+        if (next === undefined) {
+          result += "\\\\";
+          i++;
+          continue;
+        }
+        // Preserve valid escaped quotes, escaped backslashes, and escaped slashes WITHOUT flipping inStr!
+        if (next === '"' || next === "\\" || next === "/") {
+          result += "\\" + next;
+          i += 2;
+          continue;
+        }
+        // Preserve valid \uXXXX unicode escapes
+        if (next === "u" && /^[0-9a-fA-F]{4}/.test(text.substring(i + 2, i + 6))) {
+          result += text.substring(i, i + 6);
+          i += 6;
+          continue;
+        }
+        const rest = text.substring(i + 1);
+        const isWhitespaceEscape = next === "n" || next === "r" || next === "t" || next === "b" || next === "f";
+        const isLatexConflictingWithJsonEscape =
+          /^(begin|beta|binom|boxed|frac|forall|figure|right|rightarrow|rho|text|textbf|textit|times|tan|theta|triangle|to|neq|nabla|nu|not)\b/i.test(
+            rest
+          );
+
+        if (isWhitespaceEscape && !isLatexConflictingWithJsonEscape) {
+          result += "\\" + next;
+          i += 2;
+        } else {
+          // Invalid JSON escape (e.g. \left, \sqrt, \cdot, \pi, \{, \}) or LaTeX command starting with b/f/n/r/t
+          result += "\\\\" + next;
+          i += 2;
+        }
+      } else {
+        result += c;
+        i++;
+      }
+    }
+  }
+
+  return result;
+}
+
+function stripJsonCommentsOutsideStrings(text: string): string {
+  let result = "";
+  let inStr = false;
+  let i = 0;
+
+  while (i < text.length) {
+    const c = text[i];
+    if (inStr) {
+      if (c === "\\" && i + 1 < text.length) {
+        result += c + text[i + 1];
+        i += 2;
+      } else {
+        if (c === '"') inStr = false;
+        result += c;
+        i++;
+      }
+    } else {
+      if (c === '"') {
+        inStr = true;
+        result += c;
+        i++;
+      } else if (c === "/" && text[i + 1] === "/") {
+        i += 2;
+        while (i < text.length && text[i] !== "\n" && text[i] !== "\r") i++;
+      } else if (c === "/" && text[i + 1] === "*") {
+        i += 2;
+        while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+        if (i < text.length) i += 2;
       } else {
         result += c;
         i++;
@@ -656,52 +734,37 @@ function fixLatexInRawJsonText(text: string): string {
 
 /**
  * Extracts and parses JSON from AI model outputs robustly.
- * Handles markdown code fences, trailing text/preambles, JS comments, unescaped LaTeX backslashes, control characters in strings, smart quotes, and truncated JSON.
+ * Handles markdown code fences, trailing text/preambles, JS comments outside strings, unescaped LaTeX backslashes, control characters in strings, smart quotes, and truncated JSON.
  */
-function extractAndParseJson(raw: string): any {
+function extractAndParseJson(raw: string, silent: boolean = false): any {
   if (!raw || !raw.trim()) {
     throw new Error("Dữ liệu trả về từ AI trống.");
   }
 
   let text = raw.trim();
 
-  // Strip markdown code fences if wrapped
+  // Strip markdown code fences if wrapped (even if closing fence is missing due to truncation)
   text = text.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "").trim();
 
-  // Replace smart quotes
+  // Replace smart quotes outside or inside text
   text = text.replace(/[“”]/g, '"').replace(/[‘’]/g, "'");
-
-  const sanitizeJsonStrings = (str: string) => {
-    return str.replace(/"([^"\\]*(\\.[^"\\]*)*)"/g, (match) => {
-      return match
-        .replace(/\n/g, "\\n")
-        .replace(/\r/g, "\\r")
-        .replace(/\t/g, "\\t");
-    });
-  };
 
   // 1. Direct parse attempt
   try { return JSON.parse(text); } catch {}
-  try { return JSON.parse(sanitizeJsonStrings(text)); } catch {}
 
-  // 2. Fix LaTeX unescaped backslashes in JSON strings (\frac, \left, \begin, \right, \text, etc.)
+  // 2. Fix LaTeX unescaped backslashes and raw control chars in JSON strings safely
   let cleaned = fixLatexInRawJsonText(text);
   try { return JSON.parse(cleaned); } catch {}
-  try { return JSON.parse(sanitizeJsonStrings(cleaned)); } catch {}
 
-  // Strip JS comments // ... and /* ... */
-  cleaned = cleaned.replace(/([^:]|^)\/\/[^\r\n]*/g, "$1").replace(/\/\*[\s\S]*?\*\//g, "");
-  cleaned = sanitizeJsonStrings(cleaned);
-
+  // Strip JS comments ONLY outside strings (never corrupt Python `//`, CSS `/* */`, or URLs inside strings!)
+  cleaned = stripJsonCommentsOutsideStrings(cleaned);
   try { return JSON.parse(cleaned); } catch {}
 
   // Remove trailing commas before } or ]
   cleaned = cleaned.replace(/,\s*([}\]])/g, "$1");
   try { return JSON.parse(cleaned); } catch {}
 
-  // 2. Slice from FIRST '{' (or '[') to LAST '}' (or ']') to bypass prose preambles/postscripts
-  // IMPORTANT: Never advance past the first root '{' into nested objects, otherwise truncated JSON
-  // would return a single nested item instead of repairing the outer root object!
+  // 3. Slice from FIRST '{' (or '[') to LAST '}' (or ']') to bypass prose preambles/postscripts
   const firstBrace = cleaned.indexOf("{");
   const firstBracket = cleaned.indexOf("[");
   const isRootArray = firstBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace);
@@ -728,15 +791,19 @@ function extractAndParseJson(raw: string): any {
     }
   }
 
-  // 3. Auto-close truncated JSON from the FIRST root delimiter (if response was cut off near token limit)
+  // 4. Auto-close truncated JSON from the FIRST root delimiter (if response was cut off)
   const repairTruncated = (rawCandidate: string): any | null => {
+    const trimmed = rawCandidate.trim();
+    // Do NOT turn a lone "{" or "[" with no actual content into an empty object/array
+    if (trimmed.length <= 2) return null;
+
     let openBrackets = 0;
     let openBraces = 0;
     let inStr = false;
     let esc = false;
 
-    for (let i = 0; i < rawCandidate.length; i++) {
-      const c = rawCandidate[i];
+    for (let i = 0; i < trimmed.length; i++) {
+      const c = trimmed[i];
       if (inStr) {
         if (esc) esc = false;
         else if (c === "\\") esc = true;
@@ -750,15 +817,28 @@ function extractAndParseJson(raw: string): any {
       }
     }
 
-    let repaired = rawCandidate;
-    if (inStr) repaired += '"';
+    let repaired = trimmed;
+    if (inStr) {
+      // Strip dangling backslash so appended quote actually closes the string
+      if (esc) repaired = repaired.slice(0, -1);
+      repaired += '"';
+    }
     repaired = repaired.replace(/,\s*$/, "");
-    repaired = repaired.replace(/,\s*"[^"]*"\s*:\s*$/, "");
+    repaired = repaired.replace(/,\s*"[^"]*"\s*(?::\s*(?:t|tr|tru|f|fa|fal|fals|n|nu|nul|-)?)?$/i, "");
+    repaired = repaired.replace(/([{\[])\s*"[^"]*"\s*:\s*$/, "$1");
     while (openBrackets > 0) { repaired += "]"; openBrackets--; }
     while (openBraces > 0) { repaired += "}"; openBraces--; }
     repaired = repaired.replace(/,\s*([}\]])/g, "$1");
 
-    try { return JSON.parse(repaired); } catch { return null; }
+    try {
+      const parsed = JSON.parse(repaired);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Object.keys(parsed).length === 0) {
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
   };
 
   let candidate = cleaned;
@@ -778,7 +858,9 @@ function extractAndParseJson(raw: string): any {
     if (trimmedRepaired !== null) return trimmedRepaired;
   }
 
-  console.error("[JSON Parse Error] Raw AI response could not be parsed:", text.slice(0, 500));
+  if (!silent) {
+    console.warn("[JSON Parse Warning] Raw AI response could not be parsed (len=" + text.length + "):", text.slice(0, 300).replace(/\r?\n/g, " "));
+  }
   throw new Error("Không thể phân tích dữ liệu JSON trả về từ AI.");
 }
 
@@ -914,57 +996,23 @@ function normalizeMatrixAndSpecCounts(matrix: any[], spec: any[], subject?: stri
   };
 
   if (isMath) {
-    const mcqNbList = matrix.map(r => Number(r.mcq_nb) || 0);
-    const tfNbList = matrix.map(r => Number(r.tf_nb) || 0);
-    const tfThList = matrix.map(r => Number(r.tf_th) || 0);
-    const tfVdList = matrix.map(r => Number(r.tf_vd) || 0);
-    const saNbList = matrix.map(r => Number(r.sa_nb) || 0);
-    const saThList = matrix.map(r => Number(r.sa_th) || 0);
-    const saVdList = matrix.map(r => Number(r.sa_vd) || 0);
-    const tlThList = matrix.map(r => Number(r.tl_th) || 0);
-    const tlVdList = matrix.map(r => Number(r.tl_vd) || 0);
-
-    adjustSum(mcqNbList, 12);
-    adjustSum(tfNbList, 4);
-    adjustSum(tfThList, 2);
-    adjustSum(tfVdList, 2);
-    adjustSum(saNbList, 1);
-    adjustSum(saThList, 2);
-    adjustSum(saVdList, 1);
-    adjustSum(tlThList, 1);
-    adjustSum(tlVdList, 2);
-
-    matrix.forEach((r, idx) => {
-      r.mcq_nb = mcqNbList[idx];
-      r.mcq_th = 0;
-      r.mcq_vd = 0;
-
-      r.tf_nb = tfNbList[idx];
-      r.tf_th = tfThList[idx];
-      r.tf_vd = tfVdList[idx];
-
-      r.sa_nb = saNbList[idx];
-      r.sa_th = saThList[idx];
-      r.sa_vd = saVdList[idx];
-
-      r.tl_nb = 0;
-      r.tl_th = tlThList[idx];
-      r.tl_vd = tlVdList[idx];
-
-      r.total_nb = r.mcq_nb + r.tf_nb + r.sa_nb;
-      r.total_th = r.tf_th + r.sa_th + r.tl_th;
-      r.total_vd = r.tf_vd + r.sa_vd + r.tl_vd;
-
-      const pts = (r.mcq_nb * 0.25) +
-                  ((r.tf_nb + r.tf_th + r.tf_vd) * 0.25) +
-                  ((r.sa_nb + r.sa_th + r.sa_vd) * 0.5) +
-                  ((r.tl_th + r.tl_vd) * 1.0);
-      r.totalPoints = Number(pts.toFixed(2));
+    const isFinalExam = Boolean(period && period.toLowerCase().includes("cuối"));
+    const balanced = normalizeMatrixPercentages(matrix, isFinalExam, {
+      subject,
+      grade,
+      period,
     });
+    for (let idx = 0; idx < matrix.length; idx++) {
+      if (balanced[idx]) {
+        Object.assign(matrix[idx], balanced[idx]);
+      }
+    }
 
     if (spec && Array.isArray(spec) && spec.length > 0) {
       if (spec.length === matrix.length) {
         spec.forEach((s, idx) => {
+          s.topic = matrix[idx].topic || s.topic;
+          s.content = matrix[idx].content || s.content;
           s.nb_count = matrix[idx].total_nb;
           s.th_count = matrix[idx].total_th;
           s.vd_count = matrix[idx].total_vd;
@@ -1875,16 +1923,12 @@ Hãy trả về DUY NHẤT JSON theo đúng cấu trúc:
             customScopePrompt += `- ${l.name} (${l.topicName}) — Số tiết dạy: ${l.periods || 2} tiết${note} (halfGroup: "firstHalf")\n`;
           });
         } else {
-          const totalFirstInScope = (scopeConfig.firstHalfLessons || []).length;
-          const teacherPickedSubsetFirst = totalFirstInScope > selectedFirst.length && selectedFirst.length > 0;
-          customScopePrompt += teacherPickedSubsetFirst
-            ? `1. PHẦN NỬA ĐẦU HỌC KỲ (MỨC 30% = ĐÚNG 3,00 ĐIỂM — Giáo viên đã chọn lọc sẵn các bài bên dưới, BẮT BUỘC đặt lên trước và đánh dấu halfGroup="firstHalf"):\n`
-            : `1. PHẦN NỬA ĐẦU HỌC KỲ (MỨC 30% = ĐÚNG 3,00 ĐIỂM — KHÔNG BẮT BUỘC LẤY HẾT TẤT CẢ CÁC BÀI; được chọn linh hoạt bất kỳ bài trọng tâm nào trong danh sách sau, đặt lên trước và đánh dấu halfGroup="firstHalf"):\n`;
+          customScopePrompt += `1. PHẦN NỬA ĐẦU HỌC KỲ (MỨC 30% = ĐÚNG 3,00 ĐIỂM — BẮT BUỘC GIỮ ĐỦ 100% TẤT CẢ CÁC BÀI, KHÔNG BỎ SÓT BÀI NÀO, ĐẶT LÊN TRƯỚC VÀ ĐÁNH DẤU halfGroup="firstHalf"):\n`;
           selectedFirst.forEach((l: any) => {
             const note = l.splitNote ? ` [${l.splitNote}]` : "";
             customScopePrompt += `- ${l.name} (${l.topicName}) — Số tiết dạy: ${l.periods || 2} tiết${note} (halfGroup: "firstHalf")\n`;
           });
-          customScopePrompt += `2. PHẦN NỬA CUỐI HỌC KỲ (MỨC 70% = ĐÚNG 7,00 ĐIỂM — BẮT BUỘC GIỮ ĐỦ 100% TẤT CẢ CÁC BÀI, ĐẶT LIỀN SAU PHẦN NỬA ĐẦU VÀ ĐÁNH DẤU halfGroup="secondHalf"):\n`;
+          customScopePrompt += `2. PHẦN NỬA CUỐI HỌC KỲ (MỨC 70% = ĐÚNG 7,00 ĐIỂM — BẮT BUỘC GIỮ ĐỦ 100% TẤT CẢ CÁC BÀI, KHÔNG BỎ SÓT BÀI NÀO, ĐẶT LIỀN SAU PHẦN NỬA ĐẦU VÀ ĐÁNH DẤU halfGroup="secondHalf"):\n`;
           selectedSecond.forEach((l: any) => {
             const note = l.splitNote ? ` [${l.splitNote}]` : "";
             customScopePrompt += `- ${l.name} (${l.topicName}) — Số tiết dạy: ${l.periods || 2} tiết${note} (halfGroup: "secondHalf")\n`;
@@ -1925,12 +1969,12 @@ QUY TẮC CẦN TUÂN THỦ:
 2. Cột "content": Tên đầy đủ từng Bài học (không gộp bài, viết rõ "Bài 1. Tên bài").
 3. ${
   isCuoiKy
-    ? `PHẠM VI BÀI HỌC ĐỀ CUỐI KỲ:
-   - Nửa đầu học kỳ (halfGroup="firstHalf", 30% = ĐÚNG 3.00 điểm): KHÔNG bắt buộc phải lấy đủ tất cả các bài học nửa đầu; có thể chọn linh hoạt các bài kiến thức trọng tâm/bất kỳ bài phù hợp nào (nếu giáo viên đã tự lọc chọn sẵn vài bài cụ thể thì bám sát các bài đó) miễn tổng điểm nhóm nửa đầu đạt ĐÚNG 3.00 điểm (30%).
-   - Nửa cuối học kỳ (halfGroup="secondHalf", 70% = ĐÚNG 7.00 điểm): BẮT BUỘC GIỮ ĐỦ 100% TẤT CẢ CÁC BÀI HỌC nửa cuối kỳ (tuyệt đối KHÔNG bỏ sót bất kỳ bài nào ở nửa cuối học kỳ). Mọi bài đã đưa vào ma trận PHẢI có ít nhất 1 câu hỏi (tổng điểm >= 0.25).`
+    ? `YÊU CẦU BẮT BUỘC TUYỆT ĐỐI VỀ PHẠM VI & TỈ LỆ ĐỀ CUỐI KỲ (KHÔNG ĐƯỢC SAI LỆCH):
+   - Nửa đầu học kỳ (halfGroup="firstHalf", 30% = ĐÚNG 3.00 điểm): BẮT BUỘC GIỮ ĐỦ 100% TẤT CẢ CÁC BÀI HỌC nửa đầu học kỳ (tuyệt đối KHÔNG bỏ sót bất kỳ bài nào). MỌI BÀI PHẢI CÓ ÍT NHẤT 1 CÂU HỎI (tổng điểm >= 0.25) và tổng điểm cả nhóm nửa đầu bằng ĐÚNG 3.00 điểm (30%).
+   - Nửa cuối học kỳ (halfGroup="secondHalf", 70% = ĐÚNG 7.00 điểm): BẮT BUỘC GIỮ ĐỦ 100% TẤT CẢ CÁC BÀI HỌC nửa cuối học kỳ (tuyệt đối KHÔNG bỏ sót bất kỳ bài nào). MỌI BÀI PHẢI CÓ ÍT NHẤT 1 CÂU HỎI (tổng điểm >= 0.25) và tổng điểm cả nhóm nửa cuối bằng ĐÚNG 7.00 điểm (70%).`
     : `BẮT BUỘC GIỮ ĐỦ 100% TẤT CẢ CÁC BÀI HỌC trong phạm vi đã chỉ định (tuyệt đối KHÔNG bỏ sót bài nào). Mọi bài học trong ma trận PHẢI có ít nhất 1 câu hỏi (tổng điểm >= 0.25).`
 }
-4. Với đề Cuối kỳ: xếp TOÀN BỘ các dòng halfGroup="firstHalf" (30% = ĐÚNG 3.00 điểm) đứng liên tiếp phía trên, sau đó mới đến TOÀN BỘ các dòng halfGroup="secondHalf" (70% = ĐÚNG 7.00 điểm) phía dưới. Tổng điểm mỗi bài tương thích tỉ lệ thuận với số tiết dạy trong từng nửa kỳ.
+4. Với đề Cuối kỳ: xếp TOÀN BỘ các dòng halfGroup="firstHalf" (30% = ĐÚNG 3.00 điểm) đứng liên tiếp phía trên, sau đó mới đến TOÀN BỘ các dòng halfGroup="secondHalf" (70% = ĐÚNG 7.00 điểm) phía dưới. Tổng điểm mỗi bài tương thích tỉ lệ thuận với số tiết dạy trong từng nửa kỳ và ăn khớp 1:1 với Bảng đặc tả & Câu hỏi.
 
 Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
 {
@@ -2152,57 +2196,12 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
         return normalizedRow;
       });
 
-      // Reconstruct matrix in exact PPCT order:
-      // - For Midterm (!isCuoiKy) or Final Exam secondHalf (70%): ZERO-DROP GUARANTEE (never drop any selected lesson).
-      // - For Final Exam firstHalf (30%): flexible selection — NOT mandatory to include every first-half lesson
-      //   unless the teacher explicitly narrowed down the firstHalf checkbox list.
+      // STRICT ZERO-DROP GUARANTEE (100% ALL LESSONS IN BOTH HALVES):
+      // Reconstruct matrix in exact PPCT order so EVERY single selected lesson (both firstHalf 30%
+      // and secondHalf 70% for Final Exams, and all lessons for Midterms) is ALWAYS present — ZERO lessons ever dropped!
       if (customLessonList.length > 0) {
-        const rowHasQuestions = (r: any) =>
-          (Number(r?.mcq_nb) || 0) +
-            (Number(r?.mcq_th) || 0) +
-            (Number(r?.mcq_vd) || 0) +
-            (Number(r?.tf_nb) || 0) +
-            (Number(r?.tf_th) || 0) +
-            (Number(r?.tf_vd) || 0) +
-            (Number(r?.sa_nb) || 0) +
-            (Number(r?.sa_th) || 0) +
-            (Number(r?.sa_vd) || 0) +
-            (Number(r?.tl_nb) || 0) +
-            (Number(r?.tl_th) || 0) +
-            (Number(r?.tl_vd) || 0) >
-          0;
-
-        const firstItems = customLessonList.filter((i) => i.halfGroup === "firstHalf");
-        const totalFirstInScope = Array.isArray(scopeConfig?.firstHalfLessons)
-          ? scopeConfig.firstHalfLessons.length
-          : firstItems.length;
-        const teacherNarrowedFirstHalf =
-          isCuoiKy && firstItems.length > 0 && firstItems.length < totalFirstInScope;
-
-        const matchedFirstItems = firstItems.filter((i) => matchedRowByCustomIdx.has(i.idx));
-        const nonZeroFirstItems = matchedFirstItems.filter((i) =>
-          rowHasQuestions(matchedRowByCustomIdx.get(i.idx))
-        );
-
-        let selectedFirstSet: Set<number> | null = null;
-        if (isCuoiKy && !teacherNarrowedFirstHalf) {
-          if (nonZeroFirstItems.length > 0) {
-            selectedFirstSet = new Set(nonZeroFirstItems.map((i) => i.idx));
-          } else if (matchedFirstItems.length > 0) {
-            selectedFirstSet = new Set(matchedFirstItems.map((i) => i.idx));
-          }
-        }
-
         const reconstructed: any[] = [];
         for (const item of customLessonList) {
-          if (
-            isCuoiKy &&
-            item.halfGroup === "firstHalf" &&
-            selectedFirstSet &&
-            !selectedFirstSet.has(item.idx)
-          ) {
-            continue;
-          }
           const existing = matchedRowByCustomIdx.get(item.idx);
           if (existing) {
             reconstructed.push(existing);
@@ -2251,17 +2250,15 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
         }
       }
 
-      if (isMath) {
-        parsedData.matrix = normalizeMatrixPercentagesBackend(parsedData.matrix, isCuoiKy);
-        normalizeMatrixAndSpecCounts(parsedData.matrix, [], subject, String(grade), period);
-      } else {
-        parsedData.matrix = normalizeMatrixPercentages(parsedData.matrix, isCuoiKy, {
-          subject,
-          grade: String(grade),
-          period,
-          isTin6GK1: isTinHoc6GiuaKy1(subject, String(grade), period),
-        });
-      }
+      // Deterministic exact mathematical balancing for BOTH Toán học and Tin học:
+      // guarantees 100% every lesson has >= 1 question (>= 0.25đ), exact 30% (3.00đ) / 70% (7.00đ) split,
+      // whole 4-statement TF blocks per lesson, and exact cognitive level ratios!
+      parsedData.matrix = normalizeMatrixPercentages(parsedData.matrix, isCuoiKy, {
+        subject,
+        grade: String(grade),
+        period,
+        isTin6GK1: isTinHoc6GiuaKy1(subject, String(grade), period),
+      });
     }
 
     if (parsedData.endContent) {
@@ -2754,10 +2751,24 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
         `- Câu ${item.id}: BẮT BUỘC thuộc "${item.content}" (${item.topic}) — Mức độ ${item.level.toUpperCase()} (Yêu cầu cần đạt: ${item.desc.replace(/\r?\n/g, " ")}; tuyệt đối không trùng ý với câu khác).`
     );
 
-    const tfAllocationLines: string[] = tfPlan.map(
-      (item) =>
-        `- Câu ${item.id}: BẮT BUỘC thuộc chính xác bài "${item.content}" (${item.topic}) — Xây dựng 1 tình huống thực tiễn riêng biệt, 4 ý a, b, c, d kiểm tra 4 khía cạnh hoàn toàn khác nhau của bài học (${item.nbCount} ý Nhận biết, ${item.thCount} ý Thông hiểu; yêu cầu cần đạt: ${item.desc.replace(/\r?\n/g, " ")}). TUYỆT ĐỐI KHÔNG ra lệch sang bài học khác!`
-    );
+    const tfAllocationLines: string[] = tfPlan.map((item) => {
+      if (item.splitLessons && item.splitLessons.length > 1) {
+        const parts = item.splitLessons
+          .map(
+            (s) =>
+              `"${s.content}" (${s.totalStmts} ý: ${[
+                s.nbCount ? `${s.nbCount} Nhận biết` : "",
+                s.thCount ? `${s.thCount} Thông hiểu` : "",
+                s.vdCount ? `${s.vdCount} Vận dụng` : ""
+              ]
+                .filter(Boolean)
+                .join(", ")})`
+          )
+          .join(" + ");
+        return `- Câu ${item.id}: BẮT BUỘC kết hợp đúng 2 bài theo ma trận gồm ${parts} — Xây dựng 1 tình huống chung liên kết cả 2 bài, tổng đúng 4 ý a, b, c, d (${item.nbCount} ý Nhận biết, ${item.thCount} ý Thông hiểu${item.vdCount ? `, ${item.vdCount} ý Vận dụng` : ""}; yêu cầu cần đạt: ${item.desc.replace(/\r?\n/g, " ")}). TUYỆT ĐỐI KHÔNG bỏ sót bài nào!`;
+      }
+      return `- Câu ${item.id}: BẮT BUỘC thuộc chính xác bài "${item.content}" (${item.topic}) — Xây dựng 1 tình huống thực tiễn riêng biệt, 4 ý a, b, c, d kiểm tra 4 khía cạnh hoàn toàn khác nhau của bài học (${item.nbCount} ý Nhận biết, ${item.thCount} ý Thông hiểu${item.vdCount ? `, ${item.vdCount} ý Vận dụng` : ""}; yêu cầu cần đạt: ${item.desc.replace(/\r?\n/g, " ")}). TUYỆT ĐỐI KHÔNG ra lệch sang bài học khác!`;
+    });
 
     const saAllocationLines: string[] = saPlan.map(
       (item) =>
@@ -2964,7 +2975,7 @@ ${appliedAllocationLines.join("\n")}
 ${refAppliedBlock}
 LƯU Ý BẮT BUỘC:
 1. Từng câu hỏi (Câu 1, Câu 2, Câu 3) PHẢI bám sát 100% đúng bài học đã chỉ định ở mục PHÂN BỔ BẮT BUỘC phía trên. Nếu Ma trận phân bổ câu Tự luận Vận dụng ở bài nào (ví dụ: Bài 5 - Ứng xử trên mạng), thì BẮT BUỘC câu đó phải ra đúng bài học đó!
-2. Mỗi câu 1,0 điểm, kèm đáp án và thang điểm/rubric chi tiết đến 0,25đ hoặc 0,5đ.
+2. Mỗi câu 1,0 điểm, kèm đáp án và thang điểm/rubric chi tiết. QUY TẮC CHIA ĐIỂM BẮT BUỘC: Ở khung đáp án (pointsBreakdown và trong lời giải), CHỈ được phép dùng các mốc điểm là bội số của 0,25 (ví dụ: 0,25 / 0,5 / 0,75 / 1 / 1,25 / 1,5 / 2...). TUYỆT ĐỐI KHÔNG ĐƯỢC chia điểm lẻ như 0,1; 0,2; 0,3; 0,4; 0,6; 0,7; 0,8; 0,9! Tổng điểm các ý trong pointsBreakdown PHẢI bằng đúng 1.
 3. Lời giải và đáp án viết súc tích, đầy đủ ý chuẩn mực khoa học/sư phạm, đồng nhất 100% thuật ngữ và tên thư mục (dùng '${canonicalTinHocFolder || "TinHoc"}', tuyệt đối không dùng lệch sang 'TinHoc${grade}').
 4. ĐỊNH DẠNG XUỐNG DÒNG BẮT BUỘC: Nếu câu hỏi có nhiều yêu cầu/bước đánh số (1., 2., 3. hoặc a), b), c)), BẮT BUỘC dùng ký tự xuống dòng '\\n' ngay trước mỗi mục 1., 2., 3. hoặc a), b) (VD: "Em hãy thực hiện các thao tác sau:\\n1. Khởi động...\\n2. Truy cập..."), tuyệt đối không viết nối tiếp mục 1. ngay sau dấu hai chấm trên cùng một dòng!
 ${formatRules}
@@ -2984,8 +2995,8 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
       "question": "Nội dung câu hỏi ${isPracticeFormat ? "thực hành máy tính" : "tự luận trên giấy"}",
       "answer": "Đáp án và lời giải chi tiết",
       "pointsBreakdown": [
-        { "criteria": "Ý 1", "points": "0.5" },
-        { "criteria": "Ý 2", "points": "0.5" }
+        { "criteria": "Ý 1", "points": "0,5" },
+        { "criteria": "Ý 2", "points": "0,5" }
       ]${isInformaticsPractice ? `,
       "practiceTable": {
         "type": "spreadsheet",
@@ -3021,6 +3032,14 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
         responseMimeType: "application/json",
         temperature: 0.3,
         maxOutputTokens: 16384,
+      },
+      validator: (p) => {
+        if (!p || typeof p !== "object") return false;
+        if (partName === "part1" || partName === "mcq") return Array.isArray(p.mcq) && p.mcq.length > 0;
+        if (partName === "part2" || partName === "tf") return Array.isArray(p.tf) && p.tf.length > 0;
+        if (partName === "part3" || partName === "shortAnswer") return Array.isArray(p.shortAnswer) && p.shortAnswer.length > 0;
+        if (partName === "part4" || partName === "applied") return Array.isArray(p.applied) && p.applied.length > 0;
+        return Object.keys(p).length > 0;
       }
     });
 
@@ -3033,17 +3052,20 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
         : q;
 
     if (parsed && Array.isArray(parsed.mcq)) {
-      parsed.mcq = parsed.mcq.map((q: any, idx: number) =>
+      parsed.mcq = parsed.mcq.slice(0, 12).map((q: any, idx: number) =>
         cleanQuestionSvg({
           ...q,
-          lesson: mcqPlan[idx]?.content || q.lesson || ""
+          lesson: mcqPlan[idx]?.content || q.lesson || "",
+          topic: mcqPlan[idx]?.topic || q.topic || "",
+          level: mcqPlan[idx]?.level || q.level || ""
         })
       );
       parsed.mcq = balanceMcqQuestions(parsed.mcq, examCode);
     }
     if (parsed && Array.isArray(parsed.tf)) {
+      const targetTf = isMath ? 2 : 4;
       parsed.tf = balanceTfQuestions(
-        parsed.tf.map((q: any, idx: number) =>
+        parsed.tf.slice(0, targetTf).map((q: any, idx: number) =>
           cleanQuestionSvg({
             ...q,
             lesson: tfPlan[idx]?.content || q.lesson || "",
@@ -3055,23 +3077,28 @@ Hãy xuất kết quả DƯỚI DẠNG JSON duy nhất theo cấu trúc:
       );
     }
     if (parsed && Array.isArray(parsed.shortAnswer)) {
-      parsed.shortAnswer = parsed.shortAnswer.map((q: any, idx: number) =>
+      parsed.shortAnswer = parsed.shortAnswer.slice(0, 4).map((q: any, idx: number) =>
         cleanQuestionSvg({
           ...q,
           id: idx + 1,
           lesson: saPlan[idx]?.content || q.lesson || "",
-          topic: saPlan[idx]?.topic || q.topic || ""
+          topic: saPlan[idx]?.topic || q.topic || "",
+          level: saPlan[idx]?.level || q.level || ""
         })
       );
     }
     if (parsed && Array.isArray(parsed.applied)) {
-      parsed.applied = parsed.applied.map((q: any, idx: number) =>
-        cleanQuestionSvg({
-          ...q,
-          id: idx + 1,
-          lesson: appliedPlan[idx]?.content || q.lesson || "",
-          topic: appliedPlan[idx]?.topic || q.topic || ""
-        })
+      parsed.applied = parsed.applied.slice(0, 3).map((q: any, idx: number) =>
+        normalizeAppliedQuestionPoints(
+          cleanQuestionSvg({
+            ...q,
+            id: idx + 1,
+            lesson: appliedPlan[idx]?.content || q.lesson || "",
+            topic: appliedPlan[idx]?.topic || q.topic || "",
+            level: appliedPlan[idx]?.level || q.level || ""
+          }),
+          1.0
+        )
       );
     }
     return parsed;
@@ -3306,7 +3333,7 @@ ${isPracticeQ
   : "- Bài tập tự luận làm trên giấy (tính toán dung lượng, biểu diễn thông tin, thuật toán, sơ đồ khối, giải thích tình huống). TUYỆT ĐỐI KHÔNG yêu cầu thao tác phòng máy tính và CẤM TUYỆT ĐỐI ghi nhãn '(Lý thuyết)' hay '(Thực hành)'."}
 - Nếu câu hỏi có nhiều yêu cầu/bước đánh số (1., 2., 3. hoặc a), b), c)), BẮT BUỘC dùng ký tự xuống dòng '\\n' ngay trước mỗi mục.
 - Hướng dẫn giải chi tiết, rõ ràng từng bước.
-- Rubric thang điểm chi tiết (pointsBreakdown) chia nhỏ các ý (0.25đ, 0.5đ...) tổng bằng 1.0 điểm.${
+- Rubric thang điểm chi tiết (pointsBreakdown) CHỈ dùng các mốc bội số của 0,25 (0,25 / 0,5 / 0,75 / 1...). TUYỆT ĐỐI KHÔNG dùng 0,1; 0,2; 0,3; 0,4; 0,6; 0,7; 0,8; 0,9! Tổng điểm PHẢI bằng đúng 1.${
   wantsVisualOrTable
     ? `
 - HỖ TRỢ KẺ BẢNG BIỂU & HÌNH MẪU THỰC HÀNH:
@@ -3322,8 +3349,8 @@ Schema JSON:
   "question": "Yêu cầu bài toán / câu hỏi...",
   "answer": "Đáp án / Hướng dẫn giải chi tiết...",
   "pointsBreakdown": [
-    { "criteria": "Ý 1...", "points": "0.5" },
-    { "criteria": "Ý 2...", "points": "0.5" }
+    { "criteria": "Ý 1...", "points": "0,5" },
+    { "criteria": "Ý 2...", "points": "0,5" }
   ]${wantsVisualOrTable ? `,
   "practiceTable": null,
   "hasFigure": false,
@@ -3364,7 +3391,11 @@ Chỉ trả về JSON thuần tuý khớp với schema ở trên, không kèm l�
 
       const parsedQuestion = extractAndParseJson(response.text);
       parsedQuestion.id = Number(questionId);
-      return res.json(parsedQuestion);
+      const finalQuestion =
+        questionType === "applied"
+          ? normalizeAppliedQuestionPoints(parsedQuestion, 1.0)
+          : parsedQuestion;
+      return res.json(finalQuestion);
 
     } catch (error: any) {
       console.error("API Regenerate Question Error:", error);
@@ -3505,7 +3536,7 @@ QUY TẮC BẮT BUỘC ĐỐI VỚI ĐỀ CƯƠNG ÔN TẬP CỦA HỌC SINH:
      + Trắc nghiệm nhiều lựa chọn ("mcq"): 4 phương án A, B, C, D rõ ràng, 1 đáp án đúng (correctAnswer: "A"|"B"|"C"|"D"), kèm lời giải thích (explanation) chi tiết.
      + Trắc nghiệm Đúng - Sai ("tf"): Tình huống dẫn + 4 phát biểu a, b, c, d (đúng 2 ý true, 2 ý false), kèm giải thích.
      + Trắc nghiệm trả lời ngắn ("shortAnswer"): Câu hỏi tính toán, kết quả số/biểu thức ngắn gọn (answer), đơn vị tính (unit), kèm giải thích.
-     + Bài tập vận dụng / Tự luận ("applied"): Đề bài rõ ràng, đáp án / hướng dẫn giải chi tiết (answer), barem điểm chia nhỏ (pointsBreakdown).
+     + Bài tập vận dụng / Tự luận ("applied"): Đề bài rõ ràng, đáp án / hướng dẫn giải chi tiết (answer), barem điểm chia nhỏ (pointsBreakdown) CHỈ dùng các mốc 0,25 / 0,5 / 0,75 / 1 / 1,25 / 1,5 / 2... (TUYỆT ĐỐI KHÔNG dùng 0,1; 0,2; 0,3; 0,4; 0,6; 0,7; 0,8; 0,9).
 
 4. PHẦN C. ĐÁP ÁN VÀ HƯỚNG DẪN GIẢI CHI TIẾT ĐẦY ĐỦ:
    - Toàn bộ các câu hỏi trong đề cương đều phải có đáp án chính xác và lời giải chi tiết, chuẩn sư phạm.
@@ -3573,8 +3604,8 @@ CẤU TRÚC JSON TRẢ VỀ (CHỈ CHỨA CÁC CÂU HỎI MỚI ĐÃ SOẠN THÊ
       "question": "Đề bài câu hỏi tự luận / vận dụng...",
       "answer": "Hướng dẫn giải chi tiết từng bước...",
       "pointsBreakdown": [
-        { "criteria": "Ý 1...", "points": "0.5" },
-        { "criteria": "Ý 2...", "points": "0.5" }
+        { "criteria": "Ý 1...", "points": "0,5" },
+        { "criteria": "Ý 2...", "points": "0,5" }
       ],
       "isExamCore": false
     }
@@ -3663,7 +3694,7 @@ Chỉ trả về JSON thuần tuý, không có markdown hay bất kỳ lời d�
         });
       }
       mergedApplieds.forEach((q: any, idx: number) => {
-        q.id = idx + 1;
+        mergedApplieds[idx] = normalizeAppliedQuestionPoints({ ...q, id: idx + 1 });
       });
 
       parsedStudyGuide.subject = subject;

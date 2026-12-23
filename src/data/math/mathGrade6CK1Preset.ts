@@ -521,8 +521,8 @@ export const MATH_GRADE_6_CK1_STANDARD_TEST = {
       question: "a) Thực hiện phép tính: $20 - [30 - (5 - 1)^2]$\nb) Tìm x, biết: $3x - 9 = 27$.",
       answer: "a) $20 - [30 - (5 - 1)^2] = 20 - [30 - 4^2] = 20 - [30 - 16] = 20 - 14 = 6$.\nb) $3x - 9 = 27 \\implies 3x = 27 + 9 = 36 \\implies x = 36 : 3 = 12$. Vậy $x = 12$.",
       pointsBreakdown: [
-        { criteria: "Ý a: Tính đúng trong ngoặc $(5-1)^2 = 16$ và ra kết quả 6", points: "0.5" },
-        { criteria: "Ý b: Chuyển vế $3x = 36$ và tìm được $x = 12$", points: "0.5" }
+        { criteria: "Ý a: Tính đúng trong ngoặc $(5-1)^2 = 16$ và ra kết quả 6", points: "0,5" },
+        { criteria: "Ý b: Chuyển vế $3x = 36$ và tìm được $x = 12$", points: "0,5" }
       ]
     },
     {
@@ -530,8 +530,8 @@ export const MATH_GRADE_6_CK1_STANDARD_TEST = {
       question: "a) Thực hiện phép tính: $3 \\cdot 4^2 + 12 : 2024^0 - 72 : 2^3$\nb) Tính bằng cách hợp lý: $43 \\cdot 89 + 11 \\cdot 43 - 300$.",
       answer: "a) $3 \\cdot 16 + 12 : 1 - 72 : 8 = 48 + 12 - 9 = 60 - 9 = 51$.\nb) $43 \\cdot (89 + 11) - 300 = 43 \\cdot 100 - 300 = 4300 - 300 = 4000$.",
       pointsBreakdown: [
-        { criteria: "Ý a: Tính đúng lũy thừa và thứ tự phép tính ra 51", points: "0.5" },
-        { criteria: "Ý b: Áp dụng tính chất phân phối $43 \\cdot (89 + 11) - 300$ ra 4000", points: "0.5" }
+        { criteria: "Ý a: Tính đúng lũy thừa và thứ tự phép tính ra 51", points: "0,5" },
+        { criteria: "Ý b: Áp dụng tính chất phân phối $43 \\cdot (89 + 11) - 300$ ra 4000", points: "0,5" }
       ]
     },
     {
@@ -539,8 +539,8 @@ export const MATH_GRADE_6_CK1_STANDARD_TEST = {
       question: "Một mảnh vườn hình vuông có chiều dài cạnh là $20\\text{ m}$. Người ta làm hai lối đi rộng $5\\text{ m}$ cắt nhau vuông góc qua tâm như trên hình vẽ.\na) Tính chu vi mảnh vườn.\nb) Tính số tiền phải trả để lót gạch hai lối đi biết rằng chi phí lót gạch mỗi mét vuông lối đi là 110 000 đồng.",
       answer: "a) Chu vi mảnh vườn là: $20 \\cdot 4 = 80\\text{ (m)}$.\nb) Diện tích hai lối đi là: $5 \\cdot 20 + 5 \\cdot 20 - 5 \\cdot 5 = 100 + 100 - 25 = 175\\text{ (m}^2\\text{)}$.\nChi phí lót gạch là: $175 \\times 110\\,000 = 19\\,250\\,000\\text{ (đồng)}$.",
       pointsBreakdown: [
-        { criteria: "Ý a: Tính đúng chu vi mảnh vườn = 80 m", points: "0.5" },
-        { criteria: "Ý b: Tính đúng diện tích lối đi = 175 m² và chi phí = 19 250 000 đồng", points: "0.5" }
+        { criteria: "Ý a: Tính đúng chu vi mảnh vườn = 80 m", points: "0,5" },
+        { criteria: "Ý b: Tính đúng diện tích lối đi = 175 m² và chi phí = 19 250 000 đồng", points: "0,5" }
       ]
     }
   ]

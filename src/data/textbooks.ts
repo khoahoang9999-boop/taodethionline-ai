@@ -368,52 +368,71 @@ export function syncSpecificationWithMatrix(
   }
 
   if (matrixCounts.length > 0) {
-    if (baseSpec.length === matrixCounts.length) {
-      return finalizeSpecRows(
-        baseSpec.map((row, idx) => {
-          const mc = matrixCounts[idx];
-          const hasMatrixCounts = mc.nb > 0 || mc.th > 0 || mc.vd > 0;
-          return {
-            ...row,
-            topic: row.topic || mc.topic,
-            content: row.content || mc.content,
-            nb_count: hasMatrixCounts ? mc.nb : (Number(row.nb_count) || 0),
-            th_count: hasMatrixCounts ? mc.th : (Number(row.th_count) || 0),
-            vd_count: hasMatrixCounts ? mc.vd : (Number(row.vd_count) || 0),
-          };
-        }),
-        subject,
-        grade,
-        false
-      );
-    } else {
-      return finalizeSpecRows(
-        matrixCounts.map((mc, idx) => {
-          const cLower = mc.content.toLowerCase();
-          const tLower = mc.topic.toLowerCase();
-          const matched =
-            baseSpec.find((s) => {
-              const sc = (s.content || "").toLowerCase();
-              const st = (s.topic || "").toLowerCase();
-              return (sc && (cLower.includes(sc) || sc.includes(cLower))) || (st && tLower === st);
-            }) || baseSpec[idx % baseSpec.length];
+    const extractLessonNumKey = (text: string): string | null => {
+      const m = String(text || "").toLowerCase().match(/bài\s*(\d+[a-z]?)\b/i);
+      return m ? m[1].toLowerCase() : null;
+    };
+    const usedSpecIndices = new Set<number>();
 
-          return {
-            topic: mc.topic || matched?.topic || "",
-            content: mc.content || matched?.content || "",
-            nb_desc: matched?.nb_desc || "",
-            th_desc: matched?.th_desc || "",
-            vd_desc: matched?.vd_desc || "",
-            nb_count: mc.nb,
-            th_count: mc.th,
-            vd_count: mc.vd,
-          };
-        }),
-        subject,
-        grade,
-        false
-      );
-    }
+    const alignedRows: StandardSpecRow[] = matrixCounts.map((mc, idx) => {
+      const cLower = mc.content.toLowerCase().trim();
+      const tLower = mc.topic.toLowerCase().trim();
+      const mcNum = extractLessonNumKey(mc.content);
+
+      // 1. Prefer exact index match if baseSpec[idx] already refers to the same lesson
+      let matchedIdx = -1;
+      if (idx < baseSpec.length && !usedSpecIndices.has(idx)) {
+        const s = baseSpec[idx];
+        const sc = String(s.content || "").toLowerCase().trim();
+        const sNum = extractLessonNumKey(sc);
+        if ((mcNum && sNum && mcNum === sNum) || (sc && (cLower.includes(sc) || sc.includes(cLower)))) {
+          matchedIdx = idx;
+        }
+      }
+
+      // 2. Otherwise search unused baseSpec rows by lesson number or content similarity
+      if (matchedIdx === -1) {
+        matchedIdx = baseSpec.findIndex((s, sIdx) => {
+          if (usedSpecIndices.has(sIdx)) return false;
+          const sc = String(s.content || "").toLowerCase().trim();
+          const sNum = extractLessonNumKey(sc);
+          if (mcNum && sNum && mcNum === sNum) return true;
+          if (sc.length > 5 && (cLower.includes(sc) || sc.includes(cLower))) return true;
+          return false;
+        });
+      }
+
+      // 3. Fallback: match by same lesson (even if reused for a split lesson) or same index/topic
+      let matched: StandardSpecRow | undefined;
+      if (matchedIdx !== -1) {
+        usedSpecIndices.add(matchedIdx);
+        matched = baseSpec[matchedIdx];
+      } else {
+        matched =
+          baseSpec.find((s) => {
+            const sc = String(s.content || "").toLowerCase().trim();
+            const sNum = extractLessonNumKey(sc);
+            return (mcNum && sNum && mcNum === sNum) || (sc.length > 5 && (cLower.includes(sc) || sc.includes(cLower)));
+          }) ||
+          baseSpec[idx] ||
+          baseSpec.find((s) => tLower && String(s.topic || "").toLowerCase().trim() === tLower);
+      }
+
+      // ALWAYS anchor topic, content, and nb/th/vd counts strictly to Matrix for 1:1 synchronization
+      return {
+        ...(matched || {}),
+        topic: mc.topic || matched?.topic || "",
+        content: mc.content || matched?.content || "",
+        nb_desc: matched?.nb_desc || "",
+        th_desc: matched?.th_desc || "",
+        vd_desc: matched?.vd_desc || "",
+        nb_count: mc.nb,
+        th_count: mc.th,
+        vd_count: mc.vd,
+      };
+    });
+
+    return finalizeSpecRows(alignedRows, subject, grade, false);
   }
 
   // Fallback when no matrix is provided: ensure non-zero totals if all counts are currently 0
@@ -2243,11 +2262,22 @@ export interface QuestionLessonAllocation {
   desc: string;
   nbCount?: number;
   thCount?: number;
+  vdCount?: number;
+  halfGroup?: string;
+  splitLessons?: Array<{
+    topic: string;
+    content: string;
+    halfGroup?: string;
+    nbCount: number;
+    thCount: number;
+    vdCount: number;
+    totalStmts: number;
+  }>;
 }
 
 /**
  * Extracts deterministic question-to-lesson allocations from Matrix and Specification
- * so ALL exam variants (Mã 001, Mã 002, Mã 101, Mã 102...) strictly match the exact same lessons
+ * so ALL exam variants (Mã 001, Mã 002, Mã 003...) strictly match the exact same lessons 1:1
  * for MCQ, True/False, Short Answer, and Applied (Tự luận / Thực hành) questions.
  */
 export function extractMatrixQuestionPlan(
@@ -2262,6 +2292,10 @@ export function extractMatrixQuestionPlan(
   const rows = Array.isArray(matrix) && matrix.length > 0 ? matrix : syncedSpec;
 
   const findSpecForLesson = (content: string, topic: string, idx: number) => {
+    // syncedSpec is strictly 1:1 row-aligned with matrix when matrix is provided
+    if (syncedSpec.length === rows.length && syncedSpec[idx]) {
+      return syncedSpec[idx];
+    }
     const cLower = (content || "").toLowerCase();
     return (
       syncedSpec.find((s) => {
@@ -2290,7 +2324,8 @@ export function extractMatrixQuestionPlan(
         topic: topicName,
         content: lessonName,
         level: "Nhận biết",
-        desc: specRow?.nb_desc || ""
+        desc: specRow?.nb_desc || "",
+        halfGroup: row.halfGroup
       });
     }
     for (let k = 0; k < thCount && qCounter <= 12; k++) {
@@ -2299,7 +2334,8 @@ export function extractMatrixQuestionPlan(
         topic: topicName,
         content: lessonName,
         level: "Thông hiểu",
-        desc: specRow?.th_desc || ""
+        desc: specRow?.th_desc || "",
+        halfGroup: row.halfGroup
       });
     }
     for (let k = 0; k < vdCount && qCounter <= 12; k++) {
@@ -2308,7 +2344,8 @@ export function extractMatrixQuestionPlan(
         topic: topicName,
         content: lessonName,
         level: "Vận dụng",
-        desc: specRow?.vd_desc || ""
+        desc: specRow?.vd_desc || "",
+        halfGroup: row.halfGroup
       });
     }
   });
@@ -2319,49 +2356,129 @@ export function extractMatrixQuestionPlan(
   let tfCounter = 1;
 
   // First pass: award whole 4-statement TF blocks (each = 1.0 điểm) directly from each row's tf_nb + tf_th + tf_vd
-  const tfRowRemainders: { row: any; rIdx: number; rem: number }[] = [];
+  const tfRowRemainders: { row: any; rIdx: number; rem: number; remNb: number; remTh: number; remVd: number }[] = [];
   rows.forEach((row: any, rIdx: number) => {
     const lessonName = row.content || row.topic || `Bài ${rIdx + 1}`;
     const topicName = row.topic || "";
     const specRow = findSpecForLesson(lessonName, topicName, rIdx);
-    const totalTfStmts = (Number(row.tf_nb) || 0) + (Number(row.tf_th) || 0) + (Number(row.tf_vd) || 0);
+    const rNb = Number(row.tf_nb) || 0;
+    const rTh = Number(row.tf_th) || 0;
+    const rVd = Number(row.tf_vd) || 0;
+    const totalTfStmts = rNb + rTh + rVd;
     const wholeBlocks = Math.floor(totalTfStmts / 4);
+    let usedNb = 0;
+    let usedTh = 0;
+    let usedVd = 0;
     for (let b = 0; b < wholeBlocks && tfPlan.length < targetTfCount; b++) {
-      const nbPerBlock = wholeBlocks === 1 && totalTfStmts === 4 ? (Number(row.tf_nb) || 2) : 2;
-      const thPerBlock = wholeBlocks === 1 && totalTfStmts === 4 ? (Number(row.tf_th) || 2) : 2;
+      const nbPerBlock = wholeBlocks > 0 ? Math.min(rNb - usedNb, Math.round(rNb / wholeBlocks)) : 2;
+      const thPerBlock = wholeBlocks > 0 ? Math.min(rTh - usedTh, Math.round(rTh / wholeBlocks)) : (isMath ? 1 : 2);
+      const vdPerBlock = Math.max(0, Math.min(rVd - usedVd, 4 - nbPerBlock - thPerBlock));
+      usedNb += nbPerBlock;
+      usedTh += thPerBlock;
+      usedVd += vdPerBlock;
       tfPlan.push({
         id: tfCounter++,
         topic: topicName,
         content: lessonName,
         level: "Nhận biết & Thông hiểu",
-        desc: [specRow?.nb_desc, specRow?.th_desc].filter(Boolean).join(" | "),
+        desc: [specRow?.nb_desc, specRow?.th_desc, vdPerBlock > 0 ? specRow?.vd_desc : ""].filter(Boolean).join(" | "),
         nbCount: nbPerBlock,
-        thCount: thPerBlock
+        thCount: thPerBlock,
+        vdCount: vdPerBlock,
+        halfGroup: row.halfGroup
       });
     }
     const rem = totalTfStmts - wholeBlocks * 4;
     if (rem > 0) {
-      tfRowRemainders.push({ row, rIdx, rem });
+      tfRowRemainders.push({
+        row,
+        rIdx,
+        rem,
+        remNb: Math.max(0, rNb - usedNb),
+        remTh: Math.max(0, rTh - usedTh),
+        remVd: Math.max(0, rVd - usedVd)
+      });
     }
   });
 
-  // Second pass (legacy/Math matrices where TF statements may be split < 4 per row):
-  // allocate remaining TF questions to rows with the highest remaining TF statement counts
-  if (tfPlan.length < targetTfCount) {
-    tfRowRemainders.sort((a, b) => b.rem - a.rem);
-    for (const item of tfRowRemainders) {
-      if (tfPlan.length >= targetTfCount) break;
-      const lessonName = item.row.content || item.row.topic || `Bài ${item.rIdx + 1}`;
-      const topicName = item.row.topic || "";
-      const specRow = findSpecForLesson(lessonName, topicName, item.rIdx);
+  // Second pass (split TF blocks < 4 statements per row, e.g. 2+2 across two lessons in >21-lesson Math scopes):
+  // Pack remaining statements cleanly into 4-statement TF blocks preserving exact per-lesson statement counts
+  if (tfPlan.length < targetTfCount && tfRowRemainders.length > 0) {
+    const queue = tfRowRemainders.map((item) => ({ ...item }));
+    while (tfPlan.length < targetTfCount && queue.length > 0) {
+      let needed = 4;
+      const bucket: Array<{
+        row: any;
+        rIdx: number;
+        take: number;
+        nb: number;
+        th: number;
+        vd: number;
+      }> = [];
+      let qIdx = 0;
+      while (needed > 0 && qIdx < queue.length) {
+        const cur = queue[qIdx];
+        if (cur.rem <= 0) {
+          queue.splice(qIdx, 1);
+          continue;
+        }
+        const take = Math.min(needed, cur.rem);
+        const takeNb = Math.min(take, cur.remNb);
+        const takeTh = Math.min(take - takeNb, cur.remTh);
+        const takeVd = Math.min(take - takeNb - takeTh, cur.remVd);
+        bucket.push({ row: cur.row, rIdx: cur.rIdx, take, nb: takeNb, th: takeTh, vd: takeVd });
+        cur.rem -= take;
+        cur.remNb -= takeNb;
+        cur.remTh -= takeTh;
+        cur.remVd -= takeVd;
+        needed -= take;
+        if (cur.rem <= 0) {
+          queue.splice(qIdx, 1);
+        } else {
+          qIdx++;
+        }
+      }
+      if (bucket.length === 0) break;
+
+      const splitLessons = bucket.map((b) => ({
+        topic: b.row.topic || "",
+        content: b.row.content || b.row.topic || `Bài ${b.rIdx + 1}`,
+        halfGroup: b.row.halfGroup,
+        nbCount: b.nb,
+        thCount: b.th,
+        vdCount: b.vd,
+        totalStmts: b.take
+      }));
+      const uniqueTopics = Array.from(new Set(splitLessons.map((s) => s.topic).filter(Boolean)));
+      const combinedContent = splitLessons.map((s) => s.content).join(" & ");
+      const totalNb = splitLessons.reduce((s, x) => s + x.nbCount, 0);
+      const totalTh = splitLessons.reduce((s, x) => s + x.thCount, 0);
+      const totalVd = splitLessons.reduce((s, x) => s + x.vdCount, 0);
+      const combinedDesc = bucket
+        .map((b) => {
+          const lName = b.row.content || b.row.topic || `Bài ${b.rIdx + 1}`;
+          const specRow = findSpecForLesson(lName, b.row.topic || "", b.rIdx);
+          const detail = [
+            b.nb > 0 ? specRow?.nb_desc : "",
+            b.th > 0 ? specRow?.th_desc : "",
+            b.vd > 0 ? specRow?.vd_desc : ""
+          ].filter(Boolean).join("; ");
+          return bucket.length > 1 ? `[${lName} - ${b.take} ý]: ${detail}` : detail;
+        })
+        .filter(Boolean)
+        .join(" | ");
+
       tfPlan.push({
         id: tfCounter++,
-        topic: topicName,
-        content: lessonName,
+        topic: uniqueTopics.join(" & "),
+        content: combinedContent,
         level: "Nhận biết & Thông hiểu",
-        desc: [specRow?.nb_desc, specRow?.th_desc].filter(Boolean).join(" | "),
-        nbCount: 2,
-        thCount: 2
+        desc: combinedDesc,
+        nbCount: totalNb || 2,
+        thCount: totalTh || (isMath ? 1 : 2),
+        vdCount: totalVd,
+        halfGroup: bucket[0].row.halfGroup,
+        ...(splitLessons.length > 1 ? { splitLessons } : {})
       });
     }
   }
@@ -2400,13 +2517,13 @@ export function extractMatrixQuestionPlan(
       const saTh = Number(row.sa_th) || 0;
       const saVd = Number(row.sa_vd) || 0;
       for (let k = 0; k < saNb && saId <= 4; k++) {
-        saPlan.push({ id: saId++, topic: topicName, content: lessonName, level: "Nhận biết", desc: specRow?.nb_desc || "" });
+        saPlan.push({ id: saId++, topic: topicName, content: lessonName, level: "Nhận biết", desc: specRow?.nb_desc || "", halfGroup: row.halfGroup });
       }
       for (let k = 0; k < saTh && saId <= 4; k++) {
-        saPlan.push({ id: saId++, topic: topicName, content: lessonName, level: "Thông hiểu", desc: specRow?.th_desc || "" });
+        saPlan.push({ id: saId++, topic: topicName, content: lessonName, level: "Thông hiểu", desc: specRow?.th_desc || "", halfGroup: row.halfGroup });
       }
       for (let k = 0; k < saVd && saId <= 4; k++) {
-        saPlan.push({ id: saId++, topic: topicName, content: lessonName, level: "Vận dụng", desc: specRow?.vd_desc || "" });
+        saPlan.push({ id: saId++, topic: topicName, content: lessonName, level: "Vận dụng", desc: specRow?.vd_desc || "", halfGroup: row.halfGroup });
       }
     });
   }
@@ -2435,7 +2552,8 @@ export function extractMatrixQuestionPlan(
         topic: topicName,
         content: lessonName,
         level: "Nhận biết",
-        desc: specRow?.nb_desc || ""
+        desc: specRow?.nb_desc || "",
+        halfGroup: row.halfGroup
       });
     }
     for (let k = 0; k < tlTh && appliedPlan.length < 3; k++) {
@@ -2444,7 +2562,8 @@ export function extractMatrixQuestionPlan(
         topic: topicName,
         content: lessonName,
         level: "Thông hiểu",
-        desc: specRow?.th_desc || ""
+        desc: specRow?.th_desc || "",
+        halfGroup: row.halfGroup
       });
     }
     for (let k = 0; k < tlVd && appliedPlan.length < 3; k++) {
@@ -2453,7 +2572,8 @@ export function extractMatrixQuestionPlan(
         topic: topicName,
         content: lessonName,
         level: "Vận dụng",
-        desc: specRow?.vd_desc || ""
+        desc: specRow?.vd_desc || "",
+        halfGroup: row.halfGroup
       });
     }
   });

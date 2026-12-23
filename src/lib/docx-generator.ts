@@ -24,9 +24,24 @@ import { parseAppliedQuestion, formatAnswerLines } from "./formatter";
 import { getMathStandardObjectives, enrichSpecificationItem } from "../data/mathObjectives";
 import { formatPeriodDisplayLower, syncSpecificationWithMatrix, isTinHoc6GiuaKy1 } from "../data/textbooks";
 import { svgToPngBuffer } from "./math-figures";
-import { normalizeMatrixPercentages, partitionFinalExamHalves } from "./matrixUtils";
+import {
+  normalizeMatrixPercentages,
+  partitionFinalExamHalves,
+  computeMatrixQuestionLabels,
+} from "./matrixUtils";
 import { buildShortExamDocxName } from "./export-naming";
 import { getDefaultExamDateLocation } from "./dateLocationUtils";
+import { normalizePointsBreakdown, sanitizeInlineNonQuarterPoints } from "./pointsUtils";
+import {
+  formatSchoolHeaderLine,
+  formatGroupHeaderLine,
+  formatExamLessonSlotText,
+  getExamLessonSlot,
+  formatExamTimeParts,
+  formatSubjectClassLine,
+  formatSchoolYearLine,
+  formatExamPaperTitle,
+} from "./headerUtils";
 
 interface MatrixRow {
   topic: string;
@@ -707,23 +722,24 @@ function createOfficialHeaderTable(
   data: any,
   titleText: string,
   subTitleLine3: string,
-  boxedLabel: string
+  boxedLabel: string,
+  showLessonSlot = true
 ): Table {
-  const deptText = (data.departmentName || "UBND XÃ HÀM YÊN").toUpperCase();
-  const schoolText = (data.schoolName || "TRƯỜNG THCS TÂN LOAN").toUpperCase();
-  const yearText = `NĂM HỌC ${data.schoolYear || "2026 - 2027"}`;
-  const timeText = `Thời gian: ${data.time || "45 phút"} (Không kể thời gian giao đề)`;
+  const schoolText = formatSchoolHeaderLine(data.schoolName);
+  const groupText = formatGroupHeaderLine(data.departmentName);
+  const yearText = formatSchoolYearLine(data.schoolYear);
+  const { prefix: timePrefix, note: timeNote } = formatExamTimeParts(data.time);
 
-  // Left Cell children:
+  // Left Cell children (TRƯỜNG on top, TỔ below, boxed dark-red Đề chính thức)
   const leftChildren: any[] = [
     new Paragraph({
       alignment: AlignmentType.CENTER,
-      children: [new TextRun({ text: deptText, font: COMMON_FONT, size: BASE_SIZE, bold: true })],
+      children: [new TextRun({ text: schoolText, font: COMMON_FONT, size: BASE_SIZE, bold: true })],
       spacing: { before: 0, after: 40 }
     }),
     new Paragraph({
       alignment: AlignmentType.CENTER,
-      children: [new TextRun({ text: schoolText, font: COMMON_FONT, size: BASE_SIZE, bold: true })],
+      children: [new TextRun({ text: groupText, font: COMMON_FONT, size: BASE_SIZE, bold: true })],
       spacing: { before: 0, after: 80 }
     }),
   ];
@@ -734,21 +750,21 @@ function createOfficialHeaderTable(
         alignment: AlignmentType.CENTER,
         width: { size: 2200, type: WidthType.DXA },
         borders: {
-          top: { style: BorderStyle.SINGLE, size: 12, color: "000000" },
-          bottom: { style: BorderStyle.SINGLE, size: 12, color: "000000" },
-          left: { style: BorderStyle.SINGLE, size: 12, color: "000000" },
-          right: { style: BorderStyle.SINGLE, size: 12, color: "000000" },
+          top: { style: BorderStyle.SINGLE, size: 6, color: "000000" },
+          bottom: { style: BorderStyle.SINGLE, size: 6, color: "000000" },
+          left: { style: BorderStyle.SINGLE, size: 6, color: "000000" },
+          right: { style: BorderStyle.SINGLE, size: 6, color: "000000" },
         },
         rows: [
           new TableRow({
             children: [
               new TableCell({
-                margins: { top: 60, bottom: 60, left: 100, right: 100 },
+                margins: { top: 50, bottom: 50, left: 100, right: 100 },
                 children: [
                   new Paragraph({
                     alignment: AlignmentType.CENTER,
                     children: [
-                      new TextRun({ text: boxedLabel, font: COMMON_FONT, size: BASE_SIZE, bold: true })
+                      new TextRun({ text: boxedLabel, font: COMMON_FONT, size: BASE_SIZE, bold: true, color: "C00000" })
                     ]
                   })
                 ]
@@ -767,26 +783,21 @@ function createOfficialHeaderTable(
     );
   }
 
-  // Right Cell children:
-  const rightChildren: Paragraph[] = [
-    new Paragraph({
-      alignment: AlignmentType.CENTER,
-      children: [new TextRun({ text: titleText.toUpperCase(), font: COMMON_FONT, size: BASE_SIZE, bold: true })],
-      spacing: { before: 0, after: 40 }
-    }),
-    new Paragraph({
-      alignment: AlignmentType.CENTER,
-      children: [new TextRun({ text: yearText, font: COMMON_FONT, size: BASE_SIZE, bold: true })],
-      spacing: { before: 0, after: 40 }
-    }),
-  ];
-
-  if (subTitleLine3 && subTitleLine3.trim()) {
+  // Right Cell children
+  const rightChildren: Paragraph[] = [];
+  if (showLessonSlot) {
     rightChildren.push(
       new Paragraph({
         alignment: AlignmentType.CENTER,
-        children: [new TextRun({ text: subTitleLine3, font: COMMON_FONT, size: BASE_SIZE, bold: true })],
-        spacing: { before: 0, after: 40 }
+        children: [
+          new TextRun({
+            text: formatExamLessonSlotText(data.examLessonSlot || getExamLessonSlot()),
+            font: COMMON_FONT,
+            size: BASE_SIZE,
+            bold: true,
+          })
+        ],
+        spacing: { before: 0, after: 30 }
       })
     );
   }
@@ -794,7 +805,33 @@ function createOfficialHeaderTable(
   rightChildren.push(
     new Paragraph({
       alignment: AlignmentType.CENTER,
-      children: [new TextRun({ text: timeText, font: COMMON_FONT, size: BASE_SIZE, italics: true, bold: false })],
+      children: [new TextRun({ text: titleText.toUpperCase(), font: COMMON_FONT, size: BASE_SIZE, bold: true })],
+      spacing: { before: 0, after: 30 }
+    }),
+    new Paragraph({
+      alignment: AlignmentType.CENTER,
+      children: [new TextRun({ text: yearText, font: COMMON_FONT, size: BASE_SIZE, bold: true })],
+      spacing: { before: 0, after: 30 }
+    })
+  );
+
+  if (subTitleLine3 && subTitleLine3.trim()) {
+    rightChildren.push(
+      new Paragraph({
+        alignment: AlignmentType.CENTER,
+        children: [new TextRun({ text: subTitleLine3, font: COMMON_FONT, size: BASE_SIZE, bold: true })],
+        spacing: { before: 0, after: 30 }
+      })
+    );
+  }
+
+  rightChildren.push(
+    new Paragraph({
+      alignment: AlignmentType.CENTER,
+      children: [
+        new TextRun({ text: timePrefix, font: COMMON_FONT, size: BASE_SIZE, italics: false, bold: false }),
+        new TextRun({ text: timeNote, font: COMMON_FONT, size: BASE_SIZE, italics: true, bold: false }),
+      ],
     })
   );
 
@@ -921,7 +958,8 @@ function createCell(
   bold = false,
   align: any = AlignmentType.CENTER,
   color?: string,
-  italics = false
+  italics = false,
+  fontSize: number = TABLE_SIZE
 ): TableCell {
   return new TableCell({
     columnSpan: colSpan,
@@ -930,8 +968,8 @@ function createCell(
     children: [
       new Paragraph({
         alignment: align,
-        children: [new TextRun({ text, font: COMMON_FONT, size: TABLE_SIZE, bold, color, italics })],
-        spacing: { before: 60, after: 60 }
+        children: [new TextRun({ text, font: COMMON_FONT, size: fontSize, bold, color, italics })],
+        spacing: { before: 50, after: 50 }
       })
     ]
   });
@@ -1245,6 +1283,7 @@ export async function buildExamDocxBlob(
       : 0;
 
     const isMath = data.subject?.toLowerCase().trim().includes("toán") || data.subject === "Toán";
+    const rowLabels = computeMatrixQuestionLabels(data.matrix, isMath);
     const totalMcqNb = data.matrix.reduce((sum, r) => sum + (Number(r.mcq_nb) || 0), 0);
     const totalMcqTh = data.matrix.reduce((sum, r) => sum + (Number(r.mcq_th) || 0), 0);
     const totalMcqVd = data.matrix.reduce((sum, r) => sum + (Number(r.mcq_vd) || 0), 0);
@@ -1391,17 +1430,8 @@ export async function buildExamDocxBlob(
 
       rowCells.push(createCell(m.content || "", 1, 1, false, AlignmentType.LEFT));
 
-      if (isFinalExam) {
-        if (isFirstHalfStart) {
-          rowCells.push(createCell(String(firstHalfPeriods), 1, firstHalfIndices.length, false));
-        } else if (isSecondHalfStart) {
-          rowCells.push(createCell(String(secondHalfPeriods), 1, secondHalfIndices.length, false));
-        } else if (!inFirstHalf && !inSecondHalf) {
-          rowCells.push(createCell(String(m.periods || "")));
-        }
-      } else {
-        rowCells.push(createCell(String(m.periods || "")));
-      }
+      // Số tiết (hiển thị cụ thể theo từng bài, không gộp)
+      rowCells.push(createCell(String(m.periods || "")));
 
       if (isFinalExam) {
         if (isFirstHalfStart) {
@@ -1415,27 +1445,30 @@ export async function buildExamDocxBlob(
         rowCells.push(createCell(m.percentage ? `${m.percentage}%` : "", 1, 1, true, AlignmentType.CENTER, "0052CC"));
       }
 
+      const labels = rowLabels[idx];
+      const codeFontSize = 18; // 9pt so "C.1,2" and "1.a,b" stay cleanly on one line
+
       // MCQ
-      rowCells.push(createCell(formatDocxCount(m.mcq_nb)));
-      rowCells.push(createCell(formatDocxCount(m.mcq_th)));
-      rowCells.push(createCell(formatDocxCount(m.mcq_vd)));
+      rowCells.push(createCell(labels?.mcq_nb || "", 1, 1, false, AlignmentType.CENTER, undefined, false, codeFontSize));
+      rowCells.push(createCell(labels?.mcq_th || "", 1, 1, false, AlignmentType.CENTER, undefined, false, codeFontSize));
+      rowCells.push(createCell(labels?.mcq_vd || "", 1, 1, false, AlignmentType.CENTER, undefined, false, codeFontSize));
 
       // TF
-      rowCells.push(createCell(formatDocxCount(m.tf_nb)));
-      rowCells.push(createCell(formatDocxCount(m.tf_th)));
-      rowCells.push(createCell(formatDocxCount(m.tf_vd)));
+      rowCells.push(createCell(labels?.tf_nb || "", 1, 1, false, AlignmentType.CENTER, undefined, false, codeFontSize));
+      rowCells.push(createCell(labels?.tf_th || "", 1, 1, false, AlignmentType.CENTER, undefined, false, codeFontSize));
+      rowCells.push(createCell(labels?.tf_vd || "", 1, 1, false, AlignmentType.CENTER, undefined, false, codeFontSize));
 
       // Short Answer for Math
       if (isMath) {
-        rowCells.push(createCell(formatDocxCount(m.sa_nb)));
-        rowCells.push(createCell(formatDocxCount(m.sa_th)));
-        rowCells.push(createCell(formatDocxCount(m.sa_vd)));
+        rowCells.push(createCell(labels?.sa_nb || "", 1, 1, false, AlignmentType.CENTER, undefined, false, codeFontSize));
+        rowCells.push(createCell(labels?.sa_th || "", 1, 1, false, AlignmentType.CENTER, undefined, false, codeFontSize));
+        rowCells.push(createCell(labels?.sa_vd || "", 1, 1, false, AlignmentType.CENTER, undefined, false, codeFontSize));
       }
 
       // TL
-      rowCells.push(createCell(formatDocxCount(m.tl_nb)));
-      rowCells.push(createCell(formatDocxCount(m.tl_th)));
-      rowCells.push(createCell(formatDocxCount(m.tl_vd)));
+      rowCells.push(createCell(labels?.tl_nb || "", 1, 1, false, AlignmentType.CENTER, undefined, false, codeFontSize));
+      rowCells.push(createCell(labels?.tl_th || "", 1, 1, false, AlignmentType.CENTER, undefined, false, codeFontSize));
+      rowCells.push(createCell(labels?.tl_vd || "", 1, 1, false, AlignmentType.CENTER, undefined, false, codeFontSize));
 
       // Totals (in Red "C00000")
       rowCells.push(createCell(formatDocxCount(m.total_nb), 1, 1, true, AlignmentType.CENTER, "C00000"));
@@ -1608,8 +1641,8 @@ export async function buildExamDocxBlob(
       const mathChildren: (Paragraph | Table)[] = [
         createOfficialHeaderTable(
           data,
-          `KHUNG MA TRẬN & ĐẶC TẢ KIỂM TRA ${periodUpper}`,
-          `Môn: Toán ${gradeText}`,
+          `ĐỀ KIỂM TRA ${periodUpper}`,
+          formatSubjectClassLine(data.subject || "Toán", gradeText),
           ""
         ),
         new Paragraph({ spacing: { after: 180 }, children: [] }),
@@ -1777,7 +1810,20 @@ export async function buildExamDocxBlob(
           children: [
             new TextRun({ text: "2. Ma trận câu hỏi", font: COMMON_FONT, size: BASE_SIZE, bold: true }),
           ],
-          spacing: { before: 80, after: 100 },
+          spacing: { before: 80, after: 60 },
+        }),
+        new Paragraph({
+          alignment: AlignmentType.JUSTIFIED,
+          children: [
+            new TextRun({ text: "Ghi chú: ", font: COMMON_FONT, size: 22, bold: true }),
+            new TextRun({
+              text: "Ký hiệu C.1,2 là Câu 1, 2 của phần tương ứng (mỗi phần đều đánh số từ Câu 1); 1.a,b là ý a, b của Câu 1 (phần Đúng - Sai). Các mã đề (001, 002, 003, 004…) dùng chung 01 Ma trận và 01 Bảng đặc tả vì vị trí từng câu được khóa đồng nhất 1:1 (chỉ thay đổi tình huống/số liệu và đảo thứ tự phương án).",
+              font: COMMON_FONT,
+              size: 22,
+              italics: true,
+            }),
+          ],
+          spacing: { before: 0, after: 80 },
         }),
 
         new Table({
@@ -1813,8 +1859,8 @@ export async function buildExamDocxBlob(
         children: [
           createOfficialHeaderTable(
             data,
-            `KHUNG MA TRẬN ĐỀ KIỂM TRA ${periodUpper}`,
-            `Môn: ${data.subject || "Tin học"} ${gradeText}`,
+            `ĐỀ KIỂM TRA ${periodUpper}`,
+            formatSubjectClassLine(data.subject || "Tin học", gradeText),
             ""
           ),
           new Paragraph({ spacing: { after: 180 }, children: [] }),
@@ -1869,7 +1915,19 @@ export async function buildExamDocxBlob(
             ],
             spacing: PARAGRAPH_SPACING,
           }),
-          new Paragraph({ spacing: { after: 140 }, children: [] }),
+          new Paragraph({
+            alignment: AlignmentType.JUSTIFIED,
+            children: [
+              new TextRun({ text: "Ghi chú: ", font: COMMON_FONT, size: 22, bold: true }),
+              new TextRun({
+                text: "Ký hiệu C.1,2 là Câu 1, 2 của phần tương ứng (mỗi phần đều đánh số từ Câu 1); 1.a,b là ý a, b của Câu 1 (phần Đúng - Sai). Các mã đề (001, 002, 003, 004…) dùng chung 01 Ma trận và 01 Bảng đặc tả vì vị trí từng câu được khóa đồng nhất 1:1 (chỉ thay đổi tình huống/số liệu và đảo thứ tự phương án).",
+                font: COMMON_FONT,
+                size: 22,
+                italics: true,
+              }),
+            ],
+            spacing: { before: 0, after: 80 },
+          }),
 
           new Table({
             width: { size: 100, type: WidthType.PERCENTAGE },
@@ -1892,6 +1950,53 @@ export async function buildExamDocxBlob(
 
   if (resolvedSpecList && resolvedSpecList.length > 0) {
     const specList = resolvedSpecList;
+    const specLabels = computeMatrixQuestionLabels(data.matrix || [], isMath);
+    const specCodeFont = 18; // 9pt for compact sub-columns
+    const specHeaderFont = 19; // 9.5pt for narrow sub-headers
+
+    const formatSpecPts = (val: number) => {
+      if (val <= 0) return "0";
+      return Number.isInteger(val) ? String(val) : val.toFixed(2).replace(/\.?0+$/, "");
+    };
+
+    const mRows = Array.isArray(data.matrix) ? data.matrix : [];
+    const totalMcqNb = mRows.reduce((sum, r) => sum + (Number(r.mcq_nb) || 0), 0);
+    const totalMcqTh = mRows.reduce((sum, r) => sum + (Number(r.mcq_th) || 0), 0);
+    const totalMcqVd = mRows.reduce((sum, r) => sum + (Number(r.mcq_vd) || 0), 0);
+
+    const totalTfNb = mRows.reduce((sum, r) => sum + (Number(r.tf_nb) || 0), 0);
+    const totalTfTh = mRows.reduce((sum, r) => sum + (Number(r.tf_th) || 0), 0);
+    const totalTfVd = mRows.reduce((sum, r) => sum + (Number(r.tf_vd) || 0), 0);
+
+    const totalSaNb = mRows.reduce((sum, r) => sum + (Number(r.sa_nb) || 0), 0);
+    const totalSaTh = mRows.reduce((sum, r) => sum + (Number(r.sa_th) || 0), 0);
+    const totalSaVd = mRows.reduce((sum, r) => sum + (Number(r.sa_vd) || 0), 0);
+
+    const totalTlNb = mRows.reduce((sum, r) => sum + (Number(r.tl_nb) || 0), 0);
+    const totalTlTh = mRows.reduce((sum, r) => sum + (Number(r.tl_th) || 0), 0);
+    const totalTlVd = mRows.reduce((sum, r) => sum + (Number(r.tl_vd) || 0), 0);
+
+    const mcqNbPts = totalMcqNb * 0.25;
+    const mcqThPts = totalMcqTh * 0.25;
+    const mcqVdPts = totalMcqVd * 0.25;
+
+    const tfNbPts = totalTfNb * 0.25;
+    const tfThPts = totalTfTh * 0.25;
+    const tfVdPts = totalTfVd * 0.25;
+
+    const saNbPts = totalSaNb * 0.5;
+    const saThPts = totalSaTh * 0.5;
+    const saVdPts = totalSaVd * 0.5;
+
+    const tlNbPts = totalTlNb;
+    const tlThPts = totalTlTh > 0 ? totalTlTh : isMath ? 1 : 0;
+    const tlVdPts = totalTlVd > 0 ? totalTlVd : isMath ? 2 : 3;
+
+    const sumMcqPts = mcqNbPts + mcqThPts + mcqVdPts;
+    const sumTfPts = tfNbPts + tfThPts + tfVdPts;
+    const sumSaPts = saNbPts + saThPts + saVdPts;
+    const sumTlPts = tlNbPts + tlThPts + tlVdPts;
+    const sumTnPts = sumMcqPts + sumTfPts + (isMath ? sumSaPts : 0);
 
     // Calculate rowSpan and topic sequence number (TT) for topic column
     const topicSpans: number[] = new Array(specList.length).fill(1);
@@ -1918,26 +2023,59 @@ export async function buildExamDocxBlob(
       topicIdx += count;
     }
 
+    const specHeaderRows: TableRow[] = [
+      new TableRow({
+        children: [
+          createCell("TT", 1, 4, true, AlignmentType.CENTER, undefined, false, specHeaderFont),
+          createCell("Chủ đề/\nChương", 1, 4, true, AlignmentType.CENTER, undefined, false, specHeaderFont),
+          createCell("Nội dung/\nĐơn vị kiến thức", 1, 4, true, AlignmentType.CENTER, undefined, false, specHeaderFont),
+          createCell("Yêu cầu cần đạt\n(được tách ra theo 3 mức độ)", 1, 4, true, AlignmentType.CENTER, undefined, false, specHeaderFont),
+          createCell("Số câu hỏi/ý hỏi ở các mức độ đánh giá", isMath ? 12 : 9, 1, true, AlignmentType.CENTER, undefined, false, specHeaderFont),
+        ]
+      }),
+      new TableRow({
+        children: [
+          createCell("Trắc nghiệm khách quan", isMath ? 9 : 6, 1, true, AlignmentType.CENTER, undefined, false, specHeaderFont),
+          createCell(isPractice ? "Thực hành" : "Tự luận", 3, 2, true, AlignmentType.CENTER, undefined, false, specHeaderFont),
+        ]
+      }),
+      new TableRow({
+        children: [
+          createCell("Nhiều lựa chọn", 3, 1, true, AlignmentType.CENTER, undefined, false, specHeaderFont),
+          createCell("Đúng/Sai", 3, 1, true, AlignmentType.CENTER, undefined, false, specHeaderFont),
+          ...(isMath
+            ? [createCell("Trả lời ngắn", 3, 1, true, AlignmentType.CENTER, undefined, false, specHeaderFont)]
+            : []),
+        ]
+      }),
+      new TableRow({
+        children: [
+          createCell("Biết", 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell("Hiểu", 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell("Vận dụng", 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell("Biết", 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell("Hiểu", 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell("Vận dụng", 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          ...(isMath
+            ? [
+                createCell("Biết", 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+                createCell("Hiểu", 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+                createCell("Vận dụng", 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+              ]
+            : []),
+          createCell("Biết", 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell("Hiểu", 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell("Vận dụng", 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+        ]
+      }),
+    ];
+
     const specTableRows: TableRow[] = [
-      new TableRow({
-        children: [
-          createCell("TT", 1, 2, true),
-          createCell("Chương/ Chủ đề", 1, 2, true),
-          createCell("Nội dung/Đơn vị kiến thức", 1, 2, true),
-          createCell("Mức độ đánh giá", 1, 2, true),
-          createCell("Số câu hỏi theo mức độ nhận thức", 3, 1, true),
-        ]
-      }),
-      new TableRow({
-        children: [
-          createCell("Nhận biết", 1, 1, true),
-          createCell("Thông hiểu", 1, 1, true),
-          createCell("Vận dụng", 1, 1, true),
-        ]
-      }),
+      ...specHeaderRows,
       ...specList.map((s, idx) => {
         const span = topicSpans[idx];
         const topicSeq = topicSeqNumbers[idx];
+        const labels = specLabels[idx];
         const rowCells: TableCell[] = [];
 
         if (span > 0) {
@@ -1945,12 +2083,12 @@ export async function buildExamDocxBlob(
             new TableCell({
               columnSpan: 1,
               rowSpan: span,
-              verticalAlign: VerticalAlign.TOP,
+              verticalAlign: VerticalAlign.CENTER,
               children: [
                 new Paragraph({
                   alignment: AlignmentType.CENTER,
-                  children: [new TextRun({ text: String(topicSeq), font: COMMON_FONT, size: TABLE_SIZE, bold: true })],
-                  spacing: { before: 60, after: 60 }
+                  children: [new TextRun({ text: String(topicSeq), font: COMMON_FONT, size: 20, bold: true })],
+                  spacing: { before: 50, after: 50 }
                 })
               ]
             })
@@ -1959,12 +2097,12 @@ export async function buildExamDocxBlob(
             new TableCell({
               columnSpan: 1,
               rowSpan: span,
-              verticalAlign: VerticalAlign.TOP,
+              verticalAlign: VerticalAlign.CENTER,
               children: [
                 new Paragraph({
                   alignment: AlignmentType.LEFT,
-                  children: [new TextRun({ text: s.topic || "", font: COMMON_FONT, size: TABLE_SIZE, bold: true })],
-                  spacing: { before: 60, after: 60 }
+                  children: [new TextRun({ text: s.topic || "", font: COMMON_FONT, size: 20, bold: true })],
+                  spacing: { before: 50, after: 50 }
                 })
               ]
             })
@@ -1975,56 +2113,98 @@ export async function buildExamDocxBlob(
           new TableCell({
             columnSpan: 1,
             rowSpan: 1,
-            verticalAlign: VerticalAlign.TOP,
+            verticalAlign: VerticalAlign.CENTER,
             children: [
               new Paragraph({
                 alignment: AlignmentType.LEFT,
-                children: [new TextRun({ text: s.content || "", font: COMMON_FONT, size: TABLE_SIZE, bold: false })],
-                spacing: { before: 60, after: 60 }
+                children: [new TextRun({ text: s.content || "", font: COMMON_FONT, size: 20, bold: false })],
+                spacing: { before: 50, after: 50 }
               })
             ]
           }),
           createSpecDescCell(s, isMath),
-          createCell(formatDocxCount(s.nb_count)),
-          createCell(formatDocxCount(s.th_count)),
-          createCell(formatDocxCount(s.vd_count))
+          // MCQ
+          createCell(labels?.mcq_nb || "", 1, 1, false, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(labels?.mcq_th || "", 1, 1, false, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(labels?.mcq_vd || "", 1, 1, false, AlignmentType.CENTER, undefined, false, specCodeFont),
+          // TF
+          createCell(labels?.tf_nb || "", 1, 1, false, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(labels?.tf_th || "", 1, 1, false, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(labels?.tf_vd || "", 1, 1, false, AlignmentType.CENTER, undefined, false, specCodeFont),
+          // SA (Math)
+          ...(isMath
+            ? [
+                createCell(labels?.sa_nb || "", 1, 1, false, AlignmentType.CENTER, undefined, false, specCodeFont),
+                createCell(labels?.sa_th || "", 1, 1, false, AlignmentType.CENTER, undefined, false, specCodeFont),
+                createCell(labels?.sa_vd || "", 1, 1, false, AlignmentType.CENTER, undefined, false, specCodeFont),
+              ]
+            : []),
+          // TL / TH
+          createCell(labels?.tl_nb || "", 1, 1, false, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(labels?.tl_th || "", 1, 1, false, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(labels?.tl_vd || "", 1, 1, false, AlignmentType.CENTER, undefined, false, specCodeFont)
         );
 
         return new TableRow({ children: rowCells });
       }),
       new TableRow({
         children: [
-          createCell("Số lệnh hỏi TN/Số câu tự luận", 3, 1, true),
-          createCell("", 1, 1, false),
-          createCell(specList.reduce((sum, r) => sum + (Number(r.nb_count) || 0), 0) ? `${specList.reduce((sum, r) => sum + (Number(r.nb_count) || 0), 0)}TN` : (isMath ? "17TN" : "16TN"), 1, 1, true),
-          createCell(specList.reduce((sum, r) => sum + (Number(r.th_count) || 0), 0) ? `${specList.reduce((sum, r) => sum + (Number(r.th_count) || 0), 0)} TN` : (isMath ? "5 TN" : "12 TN"), 1, 1, true),
-          createCell(isMath ? "3 TL" : (isPractice ? "3TH" : "3TL"), 1, 1, true),
+          createCell(isPractice ? "Số lệnh hỏi TN/Số câu thực hành" : "Số lệnh hỏi TN/Số câu tự luận", 4, 1, true, AlignmentType.CENTER, undefined, false, specHeaderFont),
+          createCell(formatDocxCount(totalMcqNb), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(formatDocxCount(totalMcqTh), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(totalMcqVd > 0 ? formatDocxCount(totalMcqVd) : "0", 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(formatDocxCount(totalTfNb), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(formatDocxCount(totalTfTh), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(totalTfVd > 0 ? formatDocxCount(totalTfVd) : "0", 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          ...(isMath
+            ? [
+                createCell(formatDocxCount(totalSaNb), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+                createCell(formatDocxCount(totalSaTh), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+                createCell(formatDocxCount(totalSaVd), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+              ]
+            : []),
+          createCell(totalTlNb > 0 ? formatDocxCount(totalTlNb) : "0", 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(totalTlTh > 0 ? formatDocxCount(totalTlTh) : (isMath ? "1" : "0"), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(formatDocxCount(totalTlVd) || (isMath ? "2" : "3"), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
         ]
       }),
       new TableRow({
         children: [
-          createCell("Tổng số điểm", 3, 1, true),
-          createCell("", 1, 1, false),
-          createCell("4", 1, 1, true),
-          createCell("3", 1, 1, true),
-          createCell("3", 1, 1, true),
+          createCell("Tổng số điểm", 4, 1, true, AlignmentType.CENTER, undefined, false, specHeaderFont),
+          createCell(formatSpecPts(mcqNbPts), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(formatSpecPts(mcqThPts), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(formatSpecPts(mcqVdPts), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(formatSpecPts(tfNbPts), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(formatSpecPts(tfThPts), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(formatSpecPts(tfVdPts), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          ...(isMath
+            ? [
+                createCell(formatSpecPts(saNbPts), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+                createCell(formatSpecPts(saThPts), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+                createCell(formatSpecPts(saVdPts), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+              ]
+            : []),
+          createCell(formatSpecPts(tlNbPts), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(formatSpecPts(tlThPts), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
+          createCell(formatSpecPts(tlVdPts), 1, 1, true, AlignmentType.CENTER, undefined, false, specCodeFont),
         ]
       }),
       new TableRow({
         children: [
-          createCell("Tỉ lệ %", 3, 1, true, AlignmentType.CENTER, undefined, true),
-          createCell("", 1, 1, false),
-          createCell("40%", 1, 1, true, AlignmentType.CENTER, undefined, true),
-          createCell("30%", 1, 1, true, AlignmentType.CENTER, undefined, true),
-          createCell("30%", 1, 1, true, AlignmentType.CENTER, undefined, true),
+          createCell("Tỉ lệ %", 4, 1, true, AlignmentType.CENTER, undefined, true, specHeaderFont),
+          createCell(sumMcqPts > 0 ? `${Math.round(sumMcqPts * 10)}%` : "30%", 3, 1, true, AlignmentType.CENTER, undefined, true, specCodeFont),
+          createCell(sumTfPts > 0 ? `${Math.round(sumTfPts * 10)}%` : (isMath ? "20%" : "40%"), 3, 1, true, AlignmentType.CENTER, undefined, true, specCodeFont),
+          ...(isMath
+            ? [createCell(sumSaPts > 0 ? `${Math.round(sumSaPts * 10)}%` : "20%", 3, 1, true, AlignmentType.CENTER, undefined, true, specCodeFont)]
+            : []),
+          createCell(sumTlPts > 0 ? `${Math.round(sumTlPts * 10)}%` : "30%", 3, 1, true, AlignmentType.CENTER, undefined, true, specCodeFont),
         ]
       }),
       new TableRow({
         children: [
-          createCell("Tỉ lệ chung", 3, 1, true),
-          createCell("", 1, 1, false),
-          createCell("70%", 2, 1, true),
-          createCell("30%", 1, 1, true),
+          createCell("Tỉ lệ chung", 4, 1, true, AlignmentType.CENTER, undefined, false, specHeaderFont),
+          createCell(sumTnPts > 0 ? `${Math.round(sumTnPts * 10)}%` : "70%", isMath ? 9 : 6, 1, true, AlignmentType.CENTER, undefined, false, specHeaderFont),
+          createCell(sumTlPts > 0 ? `${Math.round(sumTlPts * 10)}%` : "30%", 3, 1, true, AlignmentType.CENTER, undefined, false, specHeaderFont),
         ]
       })
     ];
@@ -2040,12 +2220,24 @@ export async function buildExamDocxBlob(
       },
       children: [
         createText(
-          `II. BẢNG ĐẶC TẢ ĐỀ KIỂM TRA ${periodUpper}, MÔN ${isMath ? "TOÁN" : (data.subject?.toUpperCase() || "TIN HỌC")} ${gradeText}`,
+          `II. KHUNG BẢN ĐẶC TẢ ĐỀ KIỂM TRA ${periodUpper}, MÔN ${isMath ? "TOÁN" : (data.subject?.toUpperCase() || "TIN HỌC")} ${gradeText}`,
           true,
           false,
           AlignmentType.LEFT
         ),
-        new Paragraph({ spacing: { after: 120 }, children: [] }),
+        new Paragraph({
+          alignment: AlignmentType.JUSTIFIED,
+          children: [
+            new TextRun({ text: "Ghi chú: ", font: COMMON_FONT, size: 22, bold: true }),
+            new TextRun({
+              text: "Ký hiệu C.1,2 là Câu 1, 2 của phần tương ứng (mỗi phần đều đánh số từ Câu 1); 1.a,b là ý a, b của Câu 1 (phần Đúng - Sai). Các mã đề (001, 002, 003, 004…) dùng chung 01 Bảng đặc tả khớp 1:1 với Ma trận và từng câu hỏi trong đề.",
+              font: COMMON_FONT,
+              size: 22,
+              italics: true,
+            }),
+          ],
+          spacing: { before: 40, after: 80 },
+        }),
 
         new Table({
           width: { size: 100, type: WidthType.PERCENTAGE },
@@ -2492,11 +2684,61 @@ export async function buildExamDocxBlob(
     const examChildren = [
       createOfficialHeaderTable(
         data,
-        variant.title || data.title,
-        `Môn: ${data.subject || "Tin học"} ${data.grade || "9"} - Mã đề: ${variant.code || "001"}`,
-        "Đề chính thức"
+        formatExamPaperTitle(variant.title || data.title, data.period),
+        formatSubjectClassLine(data.subject || "Tin học", data.grade || "6"),
+        "Đề chính thức",
+        true
       ),
-      new Paragraph({ spacing: { after: 200 }, children: [] }),
+      new Paragraph({ spacing: { after: 100 }, children: [] }),
+      new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        borders: {
+          top: { style: BorderStyle.DASHED, size: 4, color: "666666" },
+          bottom: { style: BorderStyle.DASHED, size: 4, color: "666666" },
+          left: { style: BorderStyle.DASHED, size: 4, color: "666666" },
+          right: { style: BorderStyle.DASHED, size: 4, color: "666666" },
+          insideHorizontal: { style: BorderStyle.NONE, size: 0, color: "auto" },
+          insideVertical: { style: BorderStyle.NONE, size: 0, color: "auto" },
+        },
+        rows: [
+          new TableRow({
+            children: [
+              new TableCell({
+                width: { size: 58, type: WidthType.PERCENTAGE },
+                margins: { top: 60, bottom: 60, left: 100, right: 60 },
+                verticalAlign: VerticalAlign.CENTER,
+                children: [
+                  new Paragraph({
+                    children: [new TextRun({ text: "Họ và tên thí sinh: ....................................................", font: COMMON_FONT, size: 24 })],
+                  }),
+                ],
+              }),
+              new TableCell({
+                width: { size: 24, type: WidthType.PERCENTAGE },
+                margins: { top: 60, bottom: 60, left: 40, right: 40 },
+                verticalAlign: VerticalAlign.CENTER,
+                children: [
+                  new Paragraph({
+                    children: [new TextRun({ text: "Lớp / SBD: ................", font: COMMON_FONT, size: 24 })],
+                  }),
+                ],
+              }),
+              new TableCell({
+                width: { size: 18, type: WidthType.PERCENTAGE },
+                margins: { top: 60, bottom: 60, left: 40, right: 100 },
+                verticalAlign: VerticalAlign.CENTER,
+                children: [
+                  new Paragraph({
+                    alignment: AlignmentType.RIGHT,
+                    children: [new TextRun({ text: `Mã đề: ${variant.code || "001"}`, font: COMMON_FONT, size: 24, bold: true })],
+                  }),
+                ],
+              }),
+            ],
+          }),
+        ],
+      }),
+      new Paragraph({ spacing: { after: 160 }, children: [] }),
       createText("A. TRẮC NGHIỆM KHÁCH QUAN (7,0 điểm)", true),
       new Paragraph({ spacing: { after: 100 }, children: [] }),
       createText("Phần 1. Trắc nghiệm nhiều lựa chọn (3,0 điểm)", true),
@@ -2665,17 +2907,21 @@ export async function buildExamDocxBlob(
             ]
           }),
           ...(variant.applied || []).flatMap((q, appliedIdx) => {
+             const normalizedBreakdown =
+               q.pointsBreakdown && q.pointsBreakdown.length > 0
+                 ? normalizePointsBreakdown(q.pointsBreakdown, 1.0)
+                 : [];
              const rows = [
                new TableRow({
                  children: [
-                    createCell(`Câu ${appliedIdx + 1}`, 1, 1 + (q.pointsBreakdown?.length || 0), true),
-                    createAnswerCell(q.answer, 1, 1),
-                    createCell("1,00", 1, 1, true)
+                    createCell(`Câu ${appliedIdx + 1}`, 1, 1 + normalizedBreakdown.length, true),
+                    createAnswerCell(sanitizeInlineNonQuarterPoints(q.answer || ""), 1, 1),
+                    createCell("1", 1, 1, true)
                  ]
                })
              ];
-             if (q.pointsBreakdown && q.pointsBreakdown.length > 0) {
-               for (const b of q.pointsBreakdown) {
+             if (normalizedBreakdown.length > 0) {
+               for (const b of normalizedBreakdown) {
                  rows.push(new TableRow({
                    children: [
                      createCell(b.criteria, 1, 1, false, AlignmentType.LEFT),

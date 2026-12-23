@@ -1,5 +1,11 @@
 import React, { useState, useEffect } from "react";
 import { extractValidUserKeys, generateStudyGuideClientFallback } from "../lib/client-ai-fallback";
+import {
+  normalizePointsBreakdown,
+  inferTargetQuarterTotal,
+  formatQuarterPoints,
+  sanitizeInlineNonQuarterPoints
+} from "../lib/pointsUtils";
 import { 
   BookOpen, 
   Sparkles, 
@@ -1073,26 +1079,30 @@ export function StudyGuideTab({
                           </thead>
                           <tbody>
                             {studyGuideData.applied.map((q, qIdx) => {
-                              const breakdownLength = q.pointsBreakdown?.length || 0;
+                              const targetTotal = inferTargetQuarterTotal(q.pointsBreakdown, 1.0);
+                              const normalizedBreakdown =
+                                q.pointsBreakdown && q.pointsBreakdown.length > 0
+                                  ? normalizePointsBreakdown(q.pointsBreakdown, targetTotal)
+                                  : [];
                               return (
                                 <React.Fragment key={qIdx}>
                                   {/* Main row with the answer text */}
                                   <tr className="border-b border-slate-150 align-top hover:bg-slate-50/50">
                                     <td 
                                       className="p-2 border-r border-slate-200 text-center font-bold text-slate-800 bg-slate-50/30" 
-                                      rowSpan={1 + breakdownLength}
+                                      rowSpan={1 + normalizedBreakdown.length}
                                     >
                                       Câu {qIdx + 1}
                                     </td>
                                     <td className="p-2 border-r border-slate-200 text-slate-800">
-                                      {formatQuestionText(q.answer)}
+                                      {formatQuestionText(sanitizeInlineNonQuarterPoints(q.answer || ""))}
                                     </td>
                                     <td className="p-2 text-center font-bold text-slate-700">
-                                      1,00
+                                      {formatQuarterPoints(targetTotal)}
                                     </td>
                                   </tr>
                                   {/* Breakdown rows if any */}
-                                  {q.pointsBreakdown && q.pointsBreakdown.map((b, bIdx) => (
+                                  {normalizedBreakdown.map((b, bIdx) => (
                                     <tr key={bIdx} className="border-b border-slate-150 align-top hover:bg-slate-50/50 text-[10px] italic text-slate-600">
                                       <td className="p-2 border-r border-slate-200">
                                         {b.criteria}

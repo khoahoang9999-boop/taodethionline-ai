@@ -1382,6 +1382,9 @@ export default function ExamWorkspace({
                         departmentName={departmentName}
                         schoolName={schoolName}
                         schoolYear={schoolYear}
+                        subject={subject}
+                        grade={grade}
+                        period={period}
                         examCode={activeVariantCode}
                         mcq={currentVariant?.mcq}
                         tf={currentVariant?.tf}

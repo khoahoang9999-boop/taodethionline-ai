@@ -16,6 +16,12 @@ import { StudyGuideData } from "./docx-generator";
 import { svgToPngBuffer } from "./math-figures";
 import { formatAnswerLines, parseAppliedQuestion } from "./formatter";
 import { buildShortStudyGuideDocxName } from "./export-naming";
+import {
+  normalizePointsBreakdown,
+  inferTargetQuarterTotal,
+  formatQuarterPoints,
+  sanitizeInlineNonQuarterPoints
+} from "./pointsUtils";
 
 const COMMON_FONT = "Times New Roman";
 const BASE_SIZE = 26; // 13pt
@@ -752,17 +758,22 @@ export async function buildStudyGuideDocxBlob(
           ]
         }),
         ...data.applied.flatMap((q: any, i: number) => {
+           const targetTotal = inferTargetQuarterTotal(q.pointsBreakdown, 1.0);
+           const normalizedBreakdown =
+             q.pointsBreakdown && q.pointsBreakdown.length > 0
+               ? normalizePointsBreakdown(q.pointsBreakdown, targetTotal)
+               : [];
            const rows = [
              new TableRow({
                children: [
-                 createCell(`Câu ${i + 1}`, 1, 1 + (q.pointsBreakdown?.length || 0), true),
-                 createAnswerCell(q.answer, 1, 1),
-                 createCell("1,00", 1, 1, true)
+                 createCell(`Câu ${i + 1}`, 1, 1 + normalizedBreakdown.length, true),
+                 createAnswerCell(sanitizeInlineNonQuarterPoints(q.answer || ""), 1, 1),
+                 createCell(formatQuarterPoints(targetTotal), 1, 1, true)
                ]
              })
            ];
-           if (q.pointsBreakdown && q.pointsBreakdown.length > 0) {
-             for (const b of q.pointsBreakdown) {
+           if (normalizedBreakdown.length > 0) {
+             for (const b of normalizedBreakdown) {
                rows.push(new TableRow({
                  children: [
                    createCell(b.criteria, 1, 1, false, AlignmentType.LEFT),
